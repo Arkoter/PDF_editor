@@ -10,3 +10,15 @@ lopdf = "0.48"
 rfd = "0.18"
 subsetter = "0.2"
 ttf-parser = "0.25"
+
+# Dependencies (PDF parsing and rasterization) are always compiled with full
+# optimizations: unoptimized, rendering a page is 10-30x slower.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
