@@ -1,5 +1,6 @@
 use crate::engine::{self, EditOutcome, PageGeom, TextRun};
 use crate::render::{self, Kind, Message, Region, Renderer, Request};
+use egui_phosphor::regular as icons;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin,
     Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, TextEdit, TextureHandle,
@@ -112,6 +113,8 @@ pub struct PdfEditorApp {
     last_zoom: f32,
     zoom_changed_at: f64,
     show_boxes: bool,
+    /// Width the toolbar buttons take with their labels (measured), to know when to switch to icons only.
+    toolbar_full_width: f32,
     dark: bool,
     editing: Option<Editing>,
     selected: Option<(usize, usize)>,
@@ -134,6 +137,10 @@ pub struct PdfEditorApp {
 
 impl PdfEditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
+
         let dark = cc.egui_ctx.global_style().visuals.dark_mode;
         apply_style(&cc.egui_ctx, dark);
         let mut app = PdfEditorApp {
@@ -144,6 +151,7 @@ impl PdfEditorApp {
             last_zoom: 1.0,
             zoom_changed_at: 0.0,
             show_boxes: false,
+            toolbar_full_width: 0.0,
             dark,
             editing: None,
             selected: None,
@@ -583,71 +591,109 @@ impl PdfEditorApp {
     // ------------------------------------------------------------------
 
     fn toolbar(&mut self, ui: &mut Ui) {
+        // Room kept for the file name and the theme button on the right.
+        const RIGHT_RESERVE: f32 = 220.0;
+        // Below the width the labelled buttons need, show icons only (the label moves to the tooltip).
+        let compact = self.toolbar_full_width > 0.0
+            && ui.available_width() < self.toolbar_full_width + RIGHT_RESERVE;
+        let label = |icon: &str, text: &str| -> String {
+            if compact { icon.to_owned() } else { format!("{icon}  {text}") }
+        };
+        let tip = |text: &str, shortcut: &str| -> String {
+            if compact { format!("{text} ({shortcut})") } else { shortcut.to_owned() }
+        };
+
         ui.horizontal_centered(|ui| {
-            ui.label(RichText::new("📝 PDF Studio").strong().size(17.0).color(ACCENT));
-            ui.add_space(12.0);
-
-            if ui.button("📂 Ouvrir").on_hover_text("Ctrl+O").clicked() {
-                self.request_open(None);
-            }
-            let has_doc = self.doc.is_some();
-            let dirty = self.doc.as_ref().is_some_and(|d| d.dirty);
-            if ui
-                .add_enabled(has_doc, egui::Button::new("💾 Enregistrer").selected(dirty))
-                .on_hover_text("Ctrl+S")
-                .clicked()
-            {
-                self.save(false);
-            }
-            if ui
-                .add_enabled(has_doc, egui::Button::new("Enregistrer sous…"))
-                .on_hover_text("Ctrl+Maj+S")
-                .clicked()
-            {
-                self.save(true);
-            }
-            ui.separator();
-
-            let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty());
-            let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
-            if ui.add_enabled(can_undo, egui::Button::new("⟲ Annuler")).on_hover_text("Annuler (Ctrl+Z)").clicked() {
-                self.undo();
-            }
-            if ui.add_enabled(can_redo, egui::Button::new("⟳ Rétablir")).on_hover_text("Rétablir (Ctrl+Y)").clicked() {
-                self.redo();
-            }
-            ui.separator();
-
-            ui.add_enabled_ui(has_doc, |ui| {
-                if ui.button("➖").on_hover_text("Zoom arrière (Ctrl+-)").clicked() {
-                    self.set_zoom(self.zoom / 1.2);
+            let left = ui.scope(|ui| {
+                let logo = ui.label(RichText::new(label(icons::NOTE_PENCIL, "PDF Studio")).strong().size(17.0).color(ACCENT));
+                if compact {
+                    logo.on_hover_text("PDF Studio");
                 }
-                ui.label(RichText::new(format!("{:>3.0} %", self.zoom * 100.0)).monospace());
-                if ui.button("➕").on_hover_text("Zoom avant (Ctrl++)").clicked() {
-                    self.set_zoom(self.zoom * 1.2);
+                ui.add_space(if compact { 6.0 } else { 12.0 });
+
+                if ui
+                    .button(label(icons::FOLDER_OPEN, "Ouvrir"))
+                    .on_hover_text(tip("Ouvrir", "Ctrl+O"))
+                    .clicked()
+                {
+                    self.request_open(None);
                 }
-                if ui.button("↔ Ajuster").on_hover_text("Ajuster à la largeur").clicked() {
-                    self.fit_width();
+                let has_doc = self.doc.is_some();
+                let dirty = self.doc.as_ref().is_some_and(|d| d.dirty);
+                if ui
+                    .add_enabled(has_doc, egui::Button::new(label(icons::FLOPPY_DISK, "Enregistrer")).selected(dirty))
+                    .on_hover_text(tip("Enregistrer", "Ctrl+S"))
+                    .clicked()
+                {
+                    self.save(false);
+                }
+                if ui
+                    .add_enabled(has_doc, egui::Button::new(label(icons::FLOPPY_DISK_BACK, "Enregistrer sous…")))
+                    .on_hover_text(tip("Enregistrer sous…", "Ctrl+Maj+S"))
+                    .clicked()
+                {
+                    self.save(true);
                 }
                 ui.separator();
-                ui.toggle_value(&mut self.show_boxes, "▣ Zones de texte")
-                    .on_hover_text("Afficher le contour de tous les textes modifiables");
+
+                let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty());
+                let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
+                if ui
+                    .add_enabled(can_undo, egui::Button::new(label(icons::ARROW_COUNTER_CLOCKWISE, "Annuler")))
+                    .on_hover_text("Annuler (Ctrl+Z)")
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new(label(icons::ARROW_CLOCKWISE, "Rétablir")))
+                    .on_hover_text("Rétablir (Ctrl+Y)")
+                    .clicked()
+                {
+                    self.redo();
+                }
+                ui.separator();
+
+                ui.add_enabled_ui(has_doc, |ui| {
+                    if ui.button(icons::MAGNIFYING_GLASS_MINUS).on_hover_text("Zoom arrière (Ctrl+-)").clicked() {
+                        self.set_zoom(self.zoom / 1.2);
+                    }
+                    ui.label(RichText::new(format!("{:>3.0} %", self.zoom * 100.0)).monospace());
+                    if ui.button(icons::MAGNIFYING_GLASS_PLUS).on_hover_text("Zoom avant (Ctrl++)").clicked() {
+                        self.set_zoom(self.zoom * 1.2);
+                    }
+                    if ui
+                        .button(label(icons::ARROWS_OUT_LINE_HORIZONTAL, "Ajuster"))
+                        .on_hover_text("Ajuster à la largeur")
+                        .clicked()
+                    {
+                        self.fit_width();
+                    }
+                    ui.separator();
+                    ui.toggle_value(&mut self.show_boxes, label(icons::BOUNDING_BOX, "Zones de texte"))
+                        .on_hover_text("Afficher le contour de tous les textes modifiables");
+                });
             });
+            if !compact {
+                self.toolbar_full_width = left.response.rect.width();
+            }
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let icon = if self.dark { "☀" } else { "🌙" };
+                let icon = if self.dark { icons::SUN } else { icons::MOON };
                 if ui.button(icon).on_hover_text("Changer de thème").clicked() {
                     self.dark = !self.dark;
                     apply_style(ui.ctx(), self.dark);
                 }
                 if let Some(doc) = &self.doc {
-                    let mut title = RichText::new(&doc.name).strong();
-                    if doc.dirty {
-                        title = RichText::new(format!("● {}", doc.name)).strong().color(ACCENT);
-                    }
-                    ui.label(title).on_hover_text(
-                        doc.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-                    );
+                    ui.add_space(8.0);
+                    let title = if doc.dirty {
+                        RichText::new(format!("● {}", doc.name)).strong().color(ACCENT)
+                    } else {
+                        RichText::new(&doc.name).strong()
+                    };
+                    // Truncated with "…" to the room left, so it never covers the buttons.
+                    let hover = doc.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| doc.name.clone());
+                    ui.add(egui::Label::new(title).truncate()).on_hover_text(hover);
                 }
             });
         });
@@ -658,7 +704,7 @@ impl PdfEditorApp {
             let weak = ui.visuals().weak_text_color();
             match (&self.hover_info, &self.doc, &self.editing) {
                 (_, _, Some(_)) => {
-                    ui.label(RichText::new("✏ Édition — Entrée pour valider, Échap pour annuler").color(ACCENT));
+                    ui.label(RichText::new(format!("{}  Édition — Entrée pour valider, Échap pour annuler", icons::PENCIL_SIMPLE)).color(ACCENT));
                 }
                 (Some(info), _, _) => {
                     ui.label(RichText::new(info).color(weak));
@@ -738,8 +784,8 @@ impl PdfEditorApp {
     fn side_panel(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Texts, "📄 Textes de la page");
-            ui.selectable_value(&mut self.tab, Tab::Search, "🔍 Rechercher");
+            ui.selectable_value(&mut self.tab, Tab::Texts, format!("{}  Textes de la page", icons::FILE_TEXT));
+            ui.selectable_value(&mut self.tab, Tab::Search, format!("{}  Rechercher", icons::MAGNIFYING_GLASS));
         });
         ui.separator();
         match self.tab {
@@ -900,7 +946,7 @@ impl PdfEditorApp {
             Stroke::new(2.0, border),
             egui::StrokeKind::Inside,
         );
-        painter.text(card.center() - vec2(0.0, 70.0), Align2::CENTER_CENTER, "📄", FontId::proportional(56.0), ACCENT);
+        painter.text(card.center() - vec2(0.0, 70.0), Align2::CENTER_CENTER, icons::FILE_PDF, FontId::proportional(64.0), ACCENT);
         painter.text(
             card.center() + vec2(0.0, 5.0),
             Align2::CENTER_CENTER,
@@ -1231,7 +1277,7 @@ impl PdfEditorApp {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let (bg, icon) = if toast.error { (DANGER, "⚠") } else { (SUCCESS, "✔") };
+        let (bg, icon) = if toast.error { (DANGER, icons::WARNING) } else { (SUCCESS, icons::CHECK_CIRCLE) };
         egui::Area::new(Id::unique("toast"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -48.0))
             .order(egui::Order::Foreground)
