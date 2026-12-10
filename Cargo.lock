@@ -7,6 +7,7 @@ name = "PDF_editor"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "egui-phosphor",
  "hayro",
  "lopdf",
  "rfd",
@@ -1014,6 +1015,15 @@ dependencies = [
  "smallvec",
  "unicode-segmentation",
  "web-sys",
+]
+
+[[package]]
+name = "egui-phosphor"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "966e90c503befb165ac15d297a7b1ae6efdd57af6bed43aae1063d00eb15dd2c"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

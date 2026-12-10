@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 eframe = "0.38"
+egui-phosphor = "0.15"
 hayro = "0.9"
 lopdf = "0.48"
 rfd = "0.18"
