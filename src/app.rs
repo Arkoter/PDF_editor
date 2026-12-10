@@ -1,6 +1,5 @@
 use crate::engine::{self, EditOutcome, PageGeom, TextRun};
-use crate::render::{Kind, Message, Renderer};
-use egui_phosphor::regular as icons;
+use crate::render::{self, Kind, Message, Region, Renderer, Request};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin,
     Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, TextEdit, TextureHandle,
@@ -18,12 +17,34 @@ const PAGE_GAP: f32 = 36.0;
 const MARGIN: f32 = 32.0;
 const THUMB_W: f32 = 112.0;
 const MAX_UNDO: usize = 40;
+/// Above this size a page is rendered at a lower resolution, and only the
+/// visible part is rendered at full resolution (see `Kind::Detail`).
+const MAX_PAGE_PIXELS: f32 = 6_000_000.0;
+const MAX_PAGE_SIDE: f32 = 4096.0;
+/// Wait for the zoom to stop changing before rendering at the new scale.
+const ZOOM_SETTLE: f64 = 0.15;
 
 struct PageTex {
     tex: TextureHandle,
     generation: u64,
     scale: f32,
+    /// Position and size of the image in pixels at `scale`, within the page.
+    origin: [u32; 2],
+    size: [usize; 2],
 }
+
+impl PageTex {
+    /// Draw the texture over the page displayed in `page_rect` at `zoom`.
+    fn paint(&self, painter: &egui::Painter, page_rect: Rect, zoom: f32) {
+        let k = zoom / self.scale; // points per texel
+        let min = page_rect.min + vec2(self.origin[0] as f32, self.origin[1] as f32) * k;
+        let rect = Rect::from_min_size(min, vec2(self.size[0] as f32, self.size[1] as f32) * k);
+        painter.image(self.tex.id(), rect, unit_uv(), Color32::WHITE);
+    }
+}
+
+/// A page edited by an undoable operation (`None`: possibly all of them).
+type UndoEntry = (Document, Option<usize>);
 
 struct OpenDoc {
     path: Option<PathBuf>,
@@ -35,9 +56,11 @@ struct OpenDoc {
     generation: u64,
     pages: Vec<Option<PageTex>>,
     thumbs: Vec<Option<PageTex>>,
+    details: Vec<Option<PageTex>>,
+    detail_pending: Vec<Option<(u64, f32, Region)>>,
     requested: HashSet<(usize, Kind, u64, u32)>,
-    undo: Vec<Document>,
-    redo: Vec<Document>,
+    undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
     dirty: bool,
 }
 
@@ -85,9 +108,10 @@ pub struct PdfEditorApp {
     doc: Option<OpenDoc>,
     next_generation: u64,
     zoom: f32,
+    /// Zoom of the last frame, and when it last changed.
+    last_zoom: f32,
+    zoom_changed_at: f64,
     show_boxes: bool,
-    /// Width the toolbar buttons take with their labels (measured), to know when to switch to icons only.
-    toolbar_full_width: f32,
     dark: bool,
     editing: Option<Editing>,
     selected: Option<(usize, usize)>,
@@ -110,10 +134,6 @@ pub struct PdfEditorApp {
 
 impl PdfEditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
-        let mut fonts = egui::FontDefinitions::default();
-        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-        cc.egui_ctx.set_fonts(fonts);
-
         let dark = cc.egui_ctx.global_style().visuals.dark_mode;
         apply_style(&cc.egui_ctx, dark);
         let mut app = PdfEditorApp {
@@ -121,8 +141,9 @@ impl PdfEditorApp {
             doc: None,
             next_generation: 1,
             zoom: 1.0,
+            last_zoom: 1.0,
+            zoom_changed_at: 0.0,
             show_boxes: false,
-            toolbar_full_width: 0.0,
             dark,
             editing: None,
             selected: None,
@@ -218,6 +239,8 @@ impl PdfEditorApp {
             generation,
             pages: (0..n).map(|_| None).collect(),
             thumbs: (0..n).map(|_| None).collect(),
+            details: (0..n).map(|_| None).collect(),
+            detail_pending: vec![None; n],
             requested: HashSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -231,22 +254,29 @@ impl PdfEditorApp {
         self.fit_pending = true;
     }
 
-    /// Re-render and re-analyse after the document changed.
+    /// Re-render and re-analyse after the document changed. `page` is the
+    /// only page that changed, when known: the others keep their images.
     fn refresh(&mut self, page: Option<usize>) {
         let generation = self.next_generation;
         self.next_generation += 1;
         let Some(doc) = &mut self.doc else { return };
-        match engine::to_bytes(&doc.doc) {
-            Ok(bytes) => self.renderer.load(generation, Arc::new(bytes)),
-            Err(e) => {
-                self.notify(format!("Erreur interne : {e}"), true);
-                return;
-            }
-        }
+        // Serialized and parsed on a background thread.
+        self.renderer.load_document(generation, doc.doc.clone());
+        let old = doc.generation;
         doc.generation = generation;
         doc.requested.clear();
+        doc.detail_pending.iter_mut().for_each(|p| *p = None);
         match page {
-            Some(p) => doc.runs[p] = engine::page_runs(&doc.doc, doc.page_ids[p]),
+            Some(p) => {
+                for list in [&mut doc.pages, &mut doc.thumbs, &mut doc.details] {
+                    for (i, slot) in list.iter_mut().enumerate() {
+                        if let Some(t) = slot.as_mut().filter(|t| i != p && t.generation == old) {
+                            t.generation = generation;
+                        }
+                    }
+                }
+                doc.runs[p] = engine::page_runs(&doc.doc, doc.page_ids[p]);
+            }
             None => {
                 doc.runs = doc.page_ids.iter().map(|id| engine::page_runs(&doc.doc, *id)).collect()
             }
@@ -286,26 +316,26 @@ impl PdfEditorApp {
 
     fn undo(&mut self) {
         let Some(doc) = &mut self.doc else { return };
-        let Some(prev) = doc.undo.pop() else { return };
+        let Some((prev, page)) = doc.undo.pop() else { return };
         let cur = std::mem::replace(&mut doc.doc, prev);
-        doc.redo.push(cur);
+        doc.redo.push((cur, page));
         doc.dirty = true;
         self.editing = None;
-        self.refresh(None);
+        self.refresh(page);
     }
 
     fn redo(&mut self) {
         let Some(doc) = &mut self.doc else { return };
-        let Some(next) = doc.redo.pop() else { return };
+        let Some((next, page)) = doc.redo.pop() else { return };
         let cur = std::mem::replace(&mut doc.doc, next);
-        doc.undo.push(cur);
+        doc.undo.push((cur, page));
         doc.dirty = true;
         self.editing = None;
-        self.refresh(None);
+        self.refresh(page);
     }
 
-    fn push_undo(doc: &mut OpenDoc, snapshot: Document) {
-        doc.undo.push(snapshot);
+    fn push_undo(doc: &mut OpenDoc, snapshot: Document, page: Option<usize>) {
+        doc.undo.push((snapshot, page));
         if doc.undo.len() > MAX_UNDO {
             doc.undo.remove(0);
         }
@@ -318,7 +348,7 @@ impl PdfEditorApp {
         let before = doc.doc.clone();
         match engine::replace_run(&mut doc.doc, doc.page_ids[page], op_index, text) {
             Ok(outcome) => {
-                Self::push_undo(doc, before);
+                Self::push_undo(doc, before, Some(page));
                 self.refresh(Some(page));
                 match outcome {
                     EditOutcome::SameFont => self.notify("Texte modifié", false),
@@ -367,7 +397,7 @@ impl PdfEditorApp {
             self.notify(if errors > 0 { "Aucun remplacement possible." } else { "Aucune occurrence trouvée." }, errors > 0);
             return;
         }
-        Self::push_undo(doc, before);
+        Self::push_undo(doc, before, None);
         self.editing = None;
         self.refresh(None);
         let mut msg = format!("{count} texte(s) modifié(s)");
@@ -402,11 +432,22 @@ impl PdfEditorApp {
                     let slot = match r.kind {
                         Kind::Page => &mut doc.pages[r.page],
                         Kind::Thumb => &mut doc.thumbs[r.page],
+                        Kind::Detail => {
+                            let pending = &mut doc.detail_pending[r.page];
+                            if pending.is_some_and(|(g, s, reg)| {
+                                g == r.generation && s == r.scale && [reg[0], reg[1]] == r.origin
+                            }) {
+                                *pending = None;
+                            }
+                            &mut doc.details[r.page]
+                        }
                     };
                     *slot = Some(PageTex {
                         tex,
                         generation: r.generation,
                         scale: r.scale,
+                        origin: r.origin,
+                        size: r.size,
                     });
                 }
             }
@@ -542,109 +583,71 @@ impl PdfEditorApp {
     // ------------------------------------------------------------------
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        // Room kept for the file name and the theme button on the right.
-        const RIGHT_RESERVE: f32 = 220.0;
-        // Below the width the labelled buttons need, show icons only (the label moves to the tooltip).
-        let compact = self.toolbar_full_width > 0.0
-            && ui.available_width() < self.toolbar_full_width + RIGHT_RESERVE;
-        let label = |icon: &str, text: &str| -> String {
-            if compact { icon.to_owned() } else { format!("{icon}  {text}") }
-        };
-        let tip = |text: &str, shortcut: &str| -> String {
-            if compact { format!("{text} ({shortcut})") } else { shortcut.to_owned() }
-        };
-
         ui.horizontal_centered(|ui| {
-            let left = ui.scope(|ui| {
-                let logo = ui.label(RichText::new(label(icons::NOTE_PENCIL, "PDF Studio")).strong().size(17.0).color(ACCENT));
-                if compact {
-                    logo.on_hover_text("PDF Studio");
-                }
-                ui.add_space(if compact { 6.0 } else { 12.0 });
+            ui.label(RichText::new("📝 PDF Studio").strong().size(17.0).color(ACCENT));
+            ui.add_space(12.0);
 
-                if ui
-                    .button(label(icons::FOLDER_OPEN, "Ouvrir"))
-                    .on_hover_text(tip("Ouvrir", "Ctrl+O"))
-                    .clicked()
-                {
-                    self.request_open(None);
-                }
-                let has_doc = self.doc.is_some();
-                let dirty = self.doc.as_ref().is_some_and(|d| d.dirty);
-                if ui
-                    .add_enabled(has_doc, egui::Button::new(label(icons::FLOPPY_DISK, "Enregistrer")).selected(dirty))
-                    .on_hover_text(tip("Enregistrer", "Ctrl+S"))
-                    .clicked()
-                {
-                    self.save(false);
-                }
-                if ui
-                    .add_enabled(has_doc, egui::Button::new(label(icons::FLOPPY_DISK_BACK, "Enregistrer sous…")))
-                    .on_hover_text(tip("Enregistrer sous…", "Ctrl+Maj+S"))
-                    .clicked()
-                {
-                    self.save(true);
-                }
-                ui.separator();
-
-                let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty());
-                let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
-                if ui
-                    .add_enabled(can_undo, egui::Button::new(label(icons::ARROW_COUNTER_CLOCKWISE, "Annuler")))
-                    .on_hover_text("Annuler (Ctrl+Z)")
-                    .clicked()
-                {
-                    self.undo();
-                }
-                if ui
-                    .add_enabled(can_redo, egui::Button::new(label(icons::ARROW_CLOCKWISE, "Rétablir")))
-                    .on_hover_text("Rétablir (Ctrl+Y)")
-                    .clicked()
-                {
-                    self.redo();
-                }
-                ui.separator();
-
-                ui.add_enabled_ui(has_doc, |ui| {
-                    if ui.button(icons::MAGNIFYING_GLASS_MINUS).on_hover_text("Zoom arrière (Ctrl+-)").clicked() {
-                        self.set_zoom(self.zoom / 1.2);
-                    }
-                    ui.label(RichText::new(format!("{:>3.0} %", self.zoom * 100.0)).monospace());
-                    if ui.button(icons::MAGNIFYING_GLASS_PLUS).on_hover_text("Zoom avant (Ctrl++)").clicked() {
-                        self.set_zoom(self.zoom * 1.2);
-                    }
-                    if ui
-                        .button(label(icons::ARROWS_OUT_LINE_HORIZONTAL, "Ajuster"))
-                        .on_hover_text("Ajuster à la largeur")
-                        .clicked()
-                    {
-                        self.fit_width();
-                    }
-                    ui.separator();
-                    ui.toggle_value(&mut self.show_boxes, label(icons::BOUNDING_BOX, "Zones de texte"))
-                        .on_hover_text("Afficher le contour de tous les textes modifiables");
-                });
-            });
-            if !compact {
-                self.toolbar_full_width = left.response.rect.width();
+            if ui.button("📂 Ouvrir").on_hover_text("Ctrl+O").clicked() {
+                self.request_open(None);
             }
+            let has_doc = self.doc.is_some();
+            let dirty = self.doc.as_ref().is_some_and(|d| d.dirty);
+            if ui
+                .add_enabled(has_doc, egui::Button::new("💾 Enregistrer").selected(dirty))
+                .on_hover_text("Ctrl+S")
+                .clicked()
+            {
+                self.save(false);
+            }
+            if ui
+                .add_enabled(has_doc, egui::Button::new("Enregistrer sous…"))
+                .on_hover_text("Ctrl+Maj+S")
+                .clicked()
+            {
+                self.save(true);
+            }
+            ui.separator();
+
+            let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty());
+            let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
+            if ui.add_enabled(can_undo, egui::Button::new("⟲ Annuler")).on_hover_text("Annuler (Ctrl+Z)").clicked() {
+                self.undo();
+            }
+            if ui.add_enabled(can_redo, egui::Button::new("⟳ Rétablir")).on_hover_text("Rétablir (Ctrl+Y)").clicked() {
+                self.redo();
+            }
+            ui.separator();
+
+            ui.add_enabled_ui(has_doc, |ui| {
+                if ui.button("➖").on_hover_text("Zoom arrière (Ctrl+-)").clicked() {
+                    self.set_zoom(self.zoom / 1.2);
+                }
+                ui.label(RichText::new(format!("{:>3.0} %", self.zoom * 100.0)).monospace());
+                if ui.button("➕").on_hover_text("Zoom avant (Ctrl++)").clicked() {
+                    self.set_zoom(self.zoom * 1.2);
+                }
+                if ui.button("↔ Ajuster").on_hover_text("Ajuster à la largeur").clicked() {
+                    self.fit_width();
+                }
+                ui.separator();
+                ui.toggle_value(&mut self.show_boxes, "▣ Zones de texte")
+                    .on_hover_text("Afficher le contour de tous les textes modifiables");
+            });
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let icon = if self.dark { icons::SUN } else { icons::MOON };
+                let icon = if self.dark { "☀" } else { "🌙" };
                 if ui.button(icon).on_hover_text("Changer de thème").clicked() {
                     self.dark = !self.dark;
                     apply_style(ui.ctx(), self.dark);
                 }
                 if let Some(doc) = &self.doc {
-                    ui.add_space(8.0);
-                    let title = if doc.dirty {
-                        RichText::new(format!("● {}", doc.name)).strong().color(ACCENT)
-                    } else {
-                        RichText::new(&doc.name).strong()
-                    };
-                    // Truncated with "…" to the room left, so it never covers the buttons.
-                    let hover = doc.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| doc.name.clone());
-                    ui.add(egui::Label::new(title).truncate()).on_hover_text(hover);
+                    let mut title = RichText::new(&doc.name).strong();
+                    if doc.dirty {
+                        title = RichText::new(format!("● {}", doc.name)).strong().color(ACCENT);
+                    }
+                    ui.label(title).on_hover_text(
+                        doc.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    );
                 }
             });
         });
@@ -655,7 +658,7 @@ impl PdfEditorApp {
             let weak = ui.visuals().weak_text_color();
             match (&self.hover_info, &self.doc, &self.editing) {
                 (_, _, Some(_)) => {
-                    ui.label(RichText::new(format!("{}  Édition — Entrée pour valider, Échap pour annuler", icons::PENCIL_SIMPLE)).color(ACCENT));
+                    ui.label(RichText::new("✏ Édition — Entrée pour valider, Échap pour annuler").color(ACCENT));
                 }
                 (Some(info), _, _) => {
                     ui.label(RichText::new(info).color(weak));
@@ -703,7 +706,13 @@ impl PdfEditorApp {
                             let scale = (THUMB_W * ppp / w as f32).max(0.05);
                             let key = (page, Kind::Thumb, doc.generation, 0);
                             if doc.requested.insert(key) {
-                                self.renderer.render(doc.generation, page, scale, Kind::Thumb);
+                                self.renderer.render(Request {
+                                    generation: doc.generation,
+                                    page,
+                                    scale,
+                                    kind: Kind::Thumb,
+                                    region: None,
+                                });
                             }
                         }
                         let stroke = if page == current {
@@ -729,8 +738,8 @@ impl PdfEditorApp {
     fn side_panel(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Texts, format!("{}  Textes de la page", icons::FILE_TEXT));
-            ui.selectable_value(&mut self.tab, Tab::Search, format!("{}  Rechercher", icons::MAGNIFYING_GLASS));
+            ui.selectable_value(&mut self.tab, Tab::Texts, "📄 Textes de la page");
+            ui.selectable_value(&mut self.tab, Tab::Search, "🔍 Rechercher");
         });
         ui.separator();
         match self.tab {
@@ -891,7 +900,7 @@ impl PdfEditorApp {
             Stroke::new(2.0, border),
             egui::StrokeKind::Inside,
         );
-        painter.text(card.center() - vec2(0.0, 70.0), Align2::CENTER_CENTER, icons::FILE_PDF, FontId::proportional(64.0), ACCENT);
+        painter.text(card.center() - vec2(0.0, 70.0), Align2::CENTER_CENTER, "📄", FontId::proportional(56.0), ACCENT);
         painter.text(
             card.center() + vec2(0.0, 5.0),
             Align2::CENTER_CENTER,
@@ -936,6 +945,16 @@ impl PdfEditorApp {
             }
         }
 
+        let now = ui.input(|i| i.time);
+        if self.zoom != self.last_zoom {
+            self.last_zoom = self.zoom;
+            self.zoom_changed_at = now;
+        }
+        let settled = now - self.zoom_changed_at >= ZOOM_SETTLE;
+        if !settled {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(ZOOM_SETTLE));
+        }
+
         let zoom = self.zoom;
         let show_boxes = self.show_boxes;
         let selected = self.selected;
@@ -968,14 +987,19 @@ impl PdfEditorApp {
             let clip = ui.clip_rect();
             let mut y = content.top() + MARGIN;
             let mut best_visible = (f32::MIN, current_page);
+            let mut shown = (usize::MAX, 0usize);
+            // Snap to physical pixels: textures are then drawn 1:1, unblurred.
+            let snap = |v: f32| (v * ppp).round() / ppp;
 
             for page in 0..sizes.len() {
                 let size = sizes[page];
-                let page_rect = Rect::from_min_size(pos2(content.center().x - size.x / 2.0, y), size);
+                let page_rect =
+                    Rect::from_min_size(pos2(snap(content.center().x - size.x / 2.0), snap(y)), size);
                 y += size.y + PAGE_GAP;
                 if !clip.intersects(page_rect.expand(PAGE_GAP)) {
                     continue;
                 }
+                shown = (shown.0.min(page), page);
                 let visible = page_rect.intersect(clip).height();
                 if visible > best_visible.0 {
                     best_visible = (visible, page);
@@ -993,11 +1017,10 @@ impl PdfEditorApp {
                     .as_shape(page_rect, CornerRadius::ZERO),
                 );
                 painter.rect_filled(page_rect, 0.0, Color32::WHITE);
-                match &doc.pages[page] {
-                    Some(t) => {
-                        painter.image(t.tex.id(), page_rect, unit_uv(), Color32::WHITE);
-                    }
-                    None => {
+                let page_painter = painter.with_clip_rect(page_rect.intersect(clip));
+                match (&doc.pages[page], &doc.thumbs[page]) {
+                    (Some(t), _) | (None, Some(t)) => t.paint(&page_painter, page_rect, zoom),
+                    (None, None) => {
                         painter.text(
                             page_rect.center(),
                             Align2::CENTER_CENTER,
@@ -1007,6 +1030,11 @@ impl PdfEditorApp {
                         );
                     }
                 }
+                // High resolution rendering of the visible part, when zoomed in.
+                let base_scale = doc.pages[page].as_ref().map_or(0.0, |t| t.scale);
+                if let Some(d) = doc.details[page].as_ref().filter(|d| d.scale > base_scale) {
+                    d.paint(&page_painter, page_rect, zoom);
+                }
                 painter.text(
                     pos2(page_rect.center().x, page_rect.bottom() + 6.0),
                     Align2::CENTER_TOP,
@@ -1015,18 +1043,58 @@ impl PdfEditorApp {
                     ui.visuals().weak_text_color(),
                 );
 
-                // Ask for a sharper rendering when needed.
+                // Ask for a sharper rendering when needed: exactly one texel
+                // per screen pixel, the whole page if it is not too large.
                 let (pw, ph) = doc.geoms[page].view_size();
-                let max_scale = (max_side - 2.0) / (pw.max(ph) as f32);
-                let scale = ((zoom * ppp * 8.0).round() / 8.0).min(max_scale).max(0.1);
+                let (pw, ph) = (pw as f32, ph as f32);
+                let scale = ((zoom * ppp * 1000.0).round() / 1000.0).max(0.05);
+                let cap = (MAX_PAGE_SIDE.min(max_side - 2.0) / pw.max(ph))
+                    .min((MAX_PAGE_PIXELS / (pw * ph)).sqrt());
+                let base = scale.min(cap);
+                let gen_ = doc.generation;
                 let needs = doc.pages[page]
                     .as_ref()
-                    .is_none_or(|t| t.generation != doc.generation || (t.scale - scale).abs() > 0.01);
-                if needs {
-                    let key = (page, Kind::Page, doc.generation, scale.to_bits());
+                    .is_none_or(|t| t.generation != gen_ || (t.scale - base).abs() > 1e-3);
+                if needs && (settled || doc.pages[page].is_none()) {
+                    let key = (page, Kind::Page, gen_, base.to_bits());
                     if doc.requested.insert(key) {
-                        renderer.render(doc.generation, page, scale, Kind::Page);
+                        renderer.render(Request { generation: gen_, page, scale: base, kind: Kind::Page, region: None });
                     }
+                }
+                if scale > base * 1.001 {
+                    let vis = page_rect.intersect(clip);
+                    if settled && vis.width() > 0.0 && vis.height() > 0.0 {
+                        let f = scale / zoom; // pixels per point
+                        let full = render::page_pixels(pw as f64, ph as f64, scale);
+                        let lo = (vis.min - page_rect.min) * f;
+                        let hi = (vis.max - page_rect.min) * f;
+                        let need: Region = [
+                            lo.x.floor().max(0.0) as u32,
+                            lo.y.floor().max(0.0) as u32,
+                            (hi.x.ceil() as u32).min(full[0]),
+                            (hi.y.ceil() as u32).min(full[1]),
+                        ];
+                        let covers = |r: &[u32; 4]| r[0] <= need[0] && r[1] <= need[1] && r[2] >= need[2] && r[3] >= need[3];
+                        let region_of = |t: &PageTex| [t.origin[0], t.origin[1], t.origin[0] + t.size[0] as u32, t.origin[1] + t.size[1] as u32];
+                        let have = doc.details[page]
+                            .as_ref()
+                            .is_some_and(|t| t.generation == gen_ && t.scale == scale && covers(&region_of(t)));
+                        let pending = doc.detail_pending[page]
+                            .is_some_and(|(g, s, r)| g == gen_ && s == scale && covers(&r));
+                        if !have && !pending && need[2] > need[0] && need[3] > need[1] {
+                            // Render a margin around the visible part so that
+                            // scrolling a little does not need a new image.
+                            let limit = (max_side - 2.0) as u32;
+                            let (mx, my) = ((need[2] - need[0]) / 4, (need[3] - need[1]) / 4);
+                            let x0 = need[0].saturating_sub(mx);
+                            let y0 = need[1].saturating_sub(my);
+                            let region = [x0, y0, (need[2] + mx).min(full[0]).min(x0 + limit), (need[3] + my).min(full[1]).min(y0 + limit)];
+                            doc.detail_pending[page] = Some((gen_, scale, region));
+                            renderer.render(Request { generation: gen_, page, scale, kind: Kind::Detail, region: Some(region) });
+                        }
+                    }
+                } else if doc.details[page].is_some() {
+                    doc.details[page] = None;
                 }
 
                 // Text runs.
@@ -1129,6 +1197,22 @@ impl PdfEditorApp {
                 }
             }
             current_page = best_visible.1;
+
+            // Free the images of pages far from the screen (thumbnails stay
+            // and are used as placeholders).
+            let (first, last) = shown;
+            for p in 0..doc.page_count() {
+                let near = first != usize::MAX && p + 2 >= first && p <= last + 2;
+                let on_screen = first != usize::MAX && p >= first && p <= last;
+                if !on_screen {
+                    doc.details[p] = None;
+                    doc.detail_pending[p] = None;
+                }
+                if !near && doc.pages[p].is_some() {
+                    doc.pages[p] = None;
+                    doc.requested.retain(|k| !(k.0 == p && k.1 == Kind::Page));
+                }
+            }
         });
 
         self.scroll_offset = output.state.clamped_offset();
@@ -1147,7 +1231,7 @@ impl PdfEditorApp {
             return;
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        let (bg, icon) = if toast.error { (DANGER, icons::WARNING) } else { (SUCCESS, icons::CHECK_CIRCLE) };
+        let (bg, icon) = if toast.error { (DANGER, "⚠") } else { (SUCCESS, "✔") };
         egui::Area::new(Id::unique("toast"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -48.0))
             .order(egui::Order::Foreground)
