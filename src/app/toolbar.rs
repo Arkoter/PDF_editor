@@ -8,41 +8,50 @@ use egui_phosphor::regular as icons;
 
 impl PdfEditorApp {
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
-        // Room kept for the file name, the language and the theme button on the right.
-        const RIGHT_RESERVE: f32 = 270.0;
-        // Below the width the labelled buttons need, show icons only (the label moves to the tooltip).
-        let compact = self.toolbar_full_width > 0.0 && ui.available_width() < self.toolbar_full_width + RIGHT_RESERVE;
-        let label = |icon: &str, text: T| -> String {
-            if compact {
-                icon.to_owned()
-            } else {
+        // Room kept on the right for the language, the theme button and some of the file name.
+        const RIGHT_RESERVE: f32 = 230.0;
+        // The most labels that fit: a width not measured yet is tried (and
+        // measured) once, the labels move to the tooltips when they do not fit.
+        let room = ui.available_width() - RIGHT_RESERVE;
+        let density = [Density::Full, Density::Primary]
+            .into_iter()
+            .find(|d| {
+                let w = self.toolbar_widths[*d as usize];
+                w == 0.0 || w <= room
+            })
+            .unwrap_or(Density::Icons);
+        let label = |icon: &str, text: T, primary: bool| -> String {
+            if density.shows(primary) {
                 format!("{icon}  {text}")
-            }
-        };
-        let tip = |text: T, shortcut: &str| -> String {
-            if compact {
-                format!("{text} ({shortcut})")
             } else {
-                shortcut.to_owned()
+                icon.to_owned()
             }
         };
+        let tip = |text: T, shortcut: &str, primary: bool| -> String {
+            if density.shows(primary) {
+                shortcut.to_owned()
+            } else {
+                format!("{text} ({shortcut})")
+            }
+        };
+        let compact = density == Density::Icons;
 
         ui.horizontal_centered(|ui| {
             let left = ui.scope(|ui| {
-                let logo_text = if compact {
+                let logo_text = if density != Density::Full {
                     icons::NOTE_PENCIL.to_owned()
                 } else {
                     format!("{}  PDF Studio", icons::NOTE_PENCIL)
                 };
                 let logo = ui.label(RichText::new(logo_text).strong().size(17.0).color(ACCENT));
-                if compact {
+                if density != Density::Full {
                     logo.on_hover_text("PDF Studio");
                 }
                 ui.add_space(if compact { 6.0 } else { 12.0 });
 
                 if ui
-                    .button(label(icons::FOLDER_OPEN, T::Open))
-                    .on_hover_text(tip(T::Open, "Ctrl+O"))
+                    .button(label(icons::FOLDER_OPEN, T::Open, true))
+                    .on_hover_text(tip(T::Open, "Ctrl+O", true))
                     .clicked()
                 {
                     self.request_open(None);
@@ -52,16 +61,19 @@ impl PdfEditorApp {
                 if ui
                     .add_enabled(
                         has_doc,
-                        egui::Button::new(label(icons::FLOPPY_DISK, T::Save)).selected(dirty),
+                        egui::Button::new(label(icons::FLOPPY_DISK, T::Save, true)).selected(dirty),
                     )
-                    .on_hover_text(tip(T::Save, "Ctrl+S"))
+                    .on_hover_text(tip(T::Save, "Ctrl+S", true))
                     .clicked()
                 {
                     self.save(false);
                 }
                 if ui
-                    .add_enabled(has_doc, egui::Button::new(label(icons::FLOPPY_DISK_BACK, T::SaveAs)))
-                    .on_hover_text(tip(T::SaveAs, T::ShortcutSaveAs.get()))
+                    .add_enabled(
+                        has_doc,
+                        egui::Button::new(label(icons::FLOPPY_DISK_BACK, T::SaveAs, false)),
+                    )
+                    .on_hover_text(tip(T::SaveAs, T::ShortcutSaveAs.get(), false))
                     .clicked()
                 {
                     self.save(true);
@@ -73,7 +85,7 @@ impl PdfEditorApp {
                 if ui
                     .add_enabled(
                         can_undo,
-                        egui::Button::new(label(icons::ARROW_COUNTER_CLOCKWISE, T::Undo)),
+                        egui::Button::new(label(icons::ARROW_COUNTER_CLOCKWISE, T::Undo, false)),
                     )
                     .on_hover_text(format!("{} (Ctrl+Z)", T::Undo))
                     .clicked()
@@ -81,7 +93,10 @@ impl PdfEditorApp {
                     self.undo();
                 }
                 if ui
-                    .add_enabled(can_redo, egui::Button::new(label(icons::ARROW_CLOCKWISE, T::Redo)))
+                    .add_enabled(
+                        can_redo,
+                        egui::Button::new(label(icons::ARROW_CLOCKWISE, T::Redo, false)),
+                    )
                     .on_hover_text(format!("{} (Ctrl+Y)", T::Redo))
                     .clicked()
                 {
@@ -106,20 +121,18 @@ impl PdfEditorApp {
                         self.set_zoom(self.zoom * 1.2);
                     }
                     if ui
-                        .button(label(icons::ARROWS_OUT_LINE_HORIZONTAL, T::Fit))
+                        .button(label(icons::ARROWS_OUT_LINE_HORIZONTAL, T::Fit, false))
                         .on_hover_text(T::FitWidth.get())
                         .clicked()
                     {
                         self.fit_width();
                     }
                     ui.separator();
-                    ui.toggle_value(&mut self.show_boxes, label(icons::BOUNDING_BOX, T::TextBoxes))
+                    ui.toggle_value(&mut self.show_boxes, label(icons::BOUNDING_BOX, T::TextBoxes, false))
                         .on_hover_text(T::TextBoxesHint.get());
                 });
             });
-            if !compact {
-                self.toolbar_full_width = left.response.rect.width();
-            }
+            self.toolbar_widths[density as usize] = left.response.rect.width();
 
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let icon = if self.dark { icons::SUN } else { icons::MOON };
@@ -129,12 +142,14 @@ impl PdfEditorApp {
                 }
                 if language_selector(ui) {
                     // The labels changed length: measure the toolbar again.
-                    self.toolbar_full_width = 0.0;
+                    self.toolbar_widths = [0.0; 3];
                 }
                 if let Some(doc) = &self.doc {
                     ui.add_space(8.0);
                     let title = if doc.dirty {
-                        RichText::new(format!("● {}", doc.name)).strong().color(ACCENT)
+                        RichText::new(format!("{} {}", icons::DOT_OUTLINE, doc.name))
+                            .strong()
+                            .color(ACCENT)
                     } else {
                         RichText::new(&doc.name).strong()
                     };
@@ -180,6 +195,24 @@ impl PdfEditorApp {
 }
 
 /// Returns whether the language was changed.
+/// How many labels the toolbar shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Density {
+    /// Icons only.
+    Icons = 0,
+    /// Labels on the main buttons (open, save).
+    Primary = 1,
+    /// Every label.
+    Full = 2,
+}
+
+impl Density {
+    /// Whether a button (`primary` or not) shows its label.
+    fn shows(self, primary: bool) -> bool {
+        self == Density::Full || (self == Density::Primary && primary)
+    }
+}
+
 fn language_selector(ui: &mut Ui) -> bool {
     let mut lang = i18n::lang();
     egui::ComboBox::from_id_salt("language")

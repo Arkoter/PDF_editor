@@ -127,7 +127,7 @@ fn analyses_every_page() {
         let doc = f.load();
         let ids = page_ids(&doc);
         assert!(!ids.is_empty(), "no pages");
-        let (mut runs_total, mut editable_total) = (0, 0);
+        let (mut runs_total, mut editable_total, mut in_forms) = (0, 0, 0);
         for (i, &id) in ids.iter().enumerate() {
             let (w, h) = engine::page_geom(&doc, id).view_size();
             assert!(
@@ -136,15 +136,8 @@ fn analyses_every_page() {
                 i + 1
             );
             let runs = engine::page_runs(&doc, id);
-            let mut seen = std::collections::HashSet::new();
             for r in &runs {
-                assert!(
-                    seen.insert(r.op_index),
-                    "page {}: two runs at operator {}",
-                    i + 1,
-                    r.op_index
-                );
-                assert_eq!(r.ops.first(), Some(&r.op_index), "page {}: run {:?}", i + 1, r.text);
+                assert_eq!(r.ops.first(), Some(&r.id.op), "page {}: run {:?}", i + 1, r.text);
                 let [x0, y0, x1, y1] = r.bbox;
                 assert!(
                     r.bbox.iter().all(|v| v.is_finite()) && x0 <= x1 && y0 <= y1,
@@ -169,10 +162,11 @@ fn analyses_every_page() {
                 i + 1
             );
             runs_total += runs.len();
+            in_forms += runs.iter().filter(|r| r.in_form()).count();
             editable_total += runs.iter().filter(|r| r.editable).count();
         }
         eprintln!(
-            "{}: {} page(s), {runs_total} text run(s), {editable_total} editable",
+            "{}: {} page(s), {runs_total} text run(s), {editable_total} editable, {in_forms} in form XObjects",
             f.name,
             ids.len()
         );
@@ -207,8 +201,8 @@ fn identity_edit_keeps_the_text() {
             let runs = engine::page_runs(&doc, id);
             let Some(run) = editable(&runs).next() else { continue };
             let mut copy = doc.clone();
-            let outcome = engine::replace_run(&mut copy, id, run.op_index, &run.text)
-                .unwrap_or_else(|e| panic!("page {}: {e}", i + 1));
+            let outcome =
+                engine::replace_run(&mut copy, id, run.id, &run.text).unwrap_or_else(|e| panic!("page {}: {e}", i + 1));
             assert_eq!(outcome, EditOutcome::SameFont, "page {}: {:?}", i + 1, run.text);
             assert_eq!(
                 texts(&engine::page_runs(&copy, id)),
@@ -236,11 +230,10 @@ fn edits_survive_a_round_trip() {
             for run in plain.into_iter().chain(merged) {
                 let ctx = format!("page {}, {:?}", i + 1, run.text);
                 let mut copy = doc.clone();
-                let outcome =
-                    engine::replace_run(&mut copy, id, run.op_index, NEW).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                let outcome = engine::replace_run(&mut copy, id, run.id, NEW).unwrap_or_else(|e| panic!("{ctx}: {e}"));
                 let exact = !matches!(outcome, EditOutcome::Substituted(_));
                 outcomes[match outcome {
-                    EditOutcome::SameFont => 0,
+                    EditOutcome::SameFont | EditOutcome::Styled(_) => 0,
                     EditOutcome::SystemFont(_) => 1,
                     EditOutcome::Substituted(_) => 2,
                 }] += 1;
@@ -311,11 +304,15 @@ fn replace_all_rewrites_every_match() {
             return; // no text to search for (scanned document)
         };
         let word = word.to_string();
+        // Distinct runs: a form shown on several pages is one run, changed once.
         let count = |runs: &[Vec<TextRun>]| {
             runs.iter()
-                .flatten()
-                .filter(|r| r.editable && search::contains(&r.text, &word, true))
-                .count()
+                .enumerate()
+                .flat_map(|(page, runs)| runs.iter().map(move |r| (page, r)))
+                .filter(|(_, r)| r.editable && search::contains(&r.text, &word, true))
+                .map(|(page, r)| (r.id.stream.is_none().then_some(page), r.id))
+                .collect::<std::collections::HashSet<_>>()
+                .len()
         };
         let before = count(&runs);
         let stats = search::replace_in_document(&mut doc, &ids, &runs, &word, "X", true);
@@ -363,5 +360,46 @@ fn dump() {
         let out = dir.join(format!("{}.page1.png", f.name.trim_end_matches(".pdf")));
         std::fs::write(&out, png).unwrap();
         eprintln!("{} -> {}", f.name, out.display());
+    });
+}
+
+/// An undo step keeps only what the edit changed, and restores the document exactly.
+#[test]
+fn undo_keeps_only_the_changes() {
+    for_each_fixture("undo_keeps_only_the_changes", |f| {
+        let mut doc = f.load();
+        let ids = page_ids(&doc);
+        let Some((page, run)) = ids.iter().find_map(|&id| {
+            engine::page_runs(&doc, id)
+                .into_iter()
+                .find(|r| r.editable)
+                .map(|r| (id, r))
+        }) else {
+            return; // nothing to edit
+        };
+        let before = doc.clone();
+        engine::replace_run(&mut doc, page, run.id, "Édité – 2026").unwrap_or_else(|e| panic!("{e}"));
+        let patch = crate::history::Patch::between(&before, &doc);
+        let kept = patch.size();
+        let whole: usize = before.objects.len();
+        eprintln!(
+            "{}: undo step keeps {} KB ({} object(s) changed of {whole}), the file is {} KB",
+            f.name,
+            kept / 1024,
+            patch.len(),
+            f.bytes.len() / 1024
+        );
+        assert!(
+            patch.len() * 4 < whole.max(8),
+            "{} of {whole} objects kept",
+            patch.len()
+        );
+        let redo = patch.apply(&mut doc);
+        assert!(doc.objects == before.objects, "undo did not restore the document");
+        redo.apply(&mut doc);
+        assert!(
+            engine::page_runs(&doc, page).iter().any(|r| r.text.contains("Édité")),
+            "redo lost the edit"
+        );
     });
 }

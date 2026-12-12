@@ -3,12 +3,14 @@
 
 use super::style::ACCENT;
 use super::{Action, Editing, MARGIN, MAX_PAGE_PIXELS, MAX_PAGE_SIDE, OpenDoc, PAGE_GAP, PdfEditorApp, ZOOM_SETTLE};
-use crate::engine::TextRun;
+use crate::engine::{FontChoice, StandardFamily, TextRun};
+use crate::fonts;
 use crate::i18n::T;
 use crate::render::{self, Kind, Region, Renderer, Request};
+use crate::search::truncate;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Margin, Rect, ScrollArea, Sense, Shadow, Stroke,
-    TextEdit, Ui, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Margin, Rect, RichText, ScrollArea, Sense,
+    Shadow, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as icons;
 
@@ -187,15 +189,14 @@ impl PdfEditorApp {
 
                 // Text boxes.
                 let painter = ui.painter().with_clip_rect(rect.intersect(clip));
-                for run in &doc.runs[page] {
+                for (index, run) in doc.runs[page].iter().enumerate() {
                     let r = view.to_screen(doc, run.bbox).expand(1.5);
-                    let is_editing = editing
-                        .as_ref()
-                        .is_some_and(|e| e.page == page && e.op_index == run.op_index);
+                    let is_editing = editing.as_ref().is_some_and(|e| e.page == page && e.id == run.id);
                     if is_editing || !clip.intersects(r) {
                         continue;
                     }
-                    let resp = ui.interact(r, Id::unique(("run", page, run.op_index)), Sense::click());
+                    // A form drawn twice gives two runs with the same id: the index tells them apart.
+                    let resp = ui.interact(r, Id::unique(("run", page, index)), Sense::click());
                     if resp.hovered() {
                         painter.rect(
                             r,
@@ -205,7 +206,7 @@ impl PdfEditorApp {
                             egui::StrokeKind::Outside,
                         );
                         hover_info = Some(run_info(run));
-                    } else if selected == Some((page, run.op_index)) {
+                    } else if selected == Some((page, run.id)) {
                         painter.rect(
                             r,
                             2.0,
@@ -227,15 +228,12 @@ impl PdfEditorApp {
                         CursorIcon::NotAllowed
                     };
                     if resp.on_hover_cursor(cursor).clicked() {
-                        actions.push(Action::StartEdit {
-                            page,
-                            op_index: run.op_index,
-                        });
+                        actions.push(Action::StartEdit { page, id: run.id });
                     }
                 }
 
                 if let Some(ed) = editing.as_mut().filter(|e| e.page == page) {
-                    match doc.run(page, ed.op_index) {
+                    match doc.run(page, ed.id) {
                         Some(run) => inline_editor(ui, ed, run, view.to_screen(doc, run.bbox), zoom, actions),
                         None => *editing = None,
                     }
@@ -257,6 +255,10 @@ fn run_info(run: &TextRun) -> String {
     if !run.editable {
         info += " · ";
         info += T::NotEditable.get();
+    }
+    if run.in_form() {
+        info += " · ";
+        info += T::SharedElement.get();
     }
     info
 }
@@ -377,9 +379,17 @@ fn request_renders(doc: &mut OpenDoc, renderer: &Renderer, view: &PageView, ppp:
     });
 }
 
-/// Text field drawn over the run being edited (`r`: the run on screen).
+/// Text field drawn over the run being edited (`r`: the run on screen), with
+/// the formatting bar above it.
+///
+/// The edit is applied with Enter, the ✓ button or a click elsewhere, and
+/// cancelled with Escape or the ✕ button.
 fn inline_editor(ui: &mut Ui, ed: &mut Editing, run: &TextRun, r: Rect, zoom: f32, actions: &mut Vec<Action>) {
-    let font_px = (run.font_size as f32 * zoom).clamp(9.0, 160.0);
+    // Before the bar is drawn: Escape or a click may close one of its popups.
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    let size_pt = (ed.font_size * ed.style.scale) as f32;
+    let font_px = (size_pt * zoom).clamp(9.0, 160.0);
+    let [red, green, blue] = ed.style.color.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
     let galley_w = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(ed.text.clone(), FontId::proportional(font_px), Color32::BLACK))
@@ -404,40 +414,119 @@ fn inline_editor(ui: &mut Ui, ed: &mut Editing, run: &TextRun, r: Rect, zoom: f3
         TextEdit::singleline(&mut ed.text)
             .id(Id::unique("inline_editor"))
             .font(FontId::proportional(font_px))
-            .text_color(Color32::BLACK)
+            .text_color(Color32::from_rgb(red, green, blue))
             .background_color(Color32::WHITE)
             .margin(Margin::symmetric(5, 4))
             .desired_width(w),
     );
     ui.painter()
         .rect_stroke(edit_rect, 4.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
-    // Small badge with the font in use.
-    let badge = format!("{} · {:.1} pt", run.font_name, run.font_size);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(badge, FontId::proportional(11.0), Color32::WHITE);
-    let badge_rect = Rect::from_min_size(
-        pos2(edit_rect.left(), edit_rect.top() - 4.0 - galley.size().y - 6.0),
-        galley.size() + vec2(12.0, 6.0),
-    );
-    ui.painter().rect_filled(badge_rect, 4.0, ACCENT);
-    ui.painter()
-        .galley(badge_rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+
+    let bar = egui::Area::new(Id::unique("format_bar"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(edit_rect.left(), edit_rect.top() - 6.0))
+        .pivot(Align2::LEFT_BOTTOM)
+        .show(ui.ctx(), |ui| format_bar(ui, ed, run));
 
     if ed.request_focus {
         te.request_focus();
         ed.request_focus = false;
-    } else if te.lost_focus() {
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
-            actions.push(Action::CancelEdit);
-        } else {
-            actions.push(Action::ApplyEdit {
-                page: ed.page,
-                op_index: ed.op_index,
-                text: ed.text.clone(),
-            });
-        }
     }
+    let (enter, escape, press) = ui.input(|i| {
+        let press = i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten();
+        (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), press)
+    });
+    let outside = press.is_some_and(|p| !edit_rect.contains(p) && !bar.response.rect.contains(p));
+    let cancel = bar.inner == Some(false) || (escape && !popup_open);
+    let apply = bar.inner == Some(true) || (te.lost_focus() && enter) || (outside && !popup_open);
+    if cancel {
+        actions.push(Action::CancelEdit);
+    } else if apply {
+        actions.push(Action::ApplyEdit {
+            page: ed.page,
+            id: ed.id,
+            text: ed.text.clone(),
+            style: ed.changed_style(),
+        });
+    }
+}
+
+/// Font, weight, slant, size and colour of the edited text, and the buttons
+/// to apply or cancel. Returns `Some(true)` to apply, `Some(false)` to cancel.
+fn format_bar(ui: &mut Ui, ed: &mut Editing, run: &TextRun) -> Option<bool> {
+    let mut command = None;
+    Frame::popup(ui.style())
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                font_menu(ui, ed, run);
+                ui.toggle_value(&mut ed.style.bold, RichText::new(icons::TEXT_B).strong())
+                    .on_hover_text(T::Bold.get());
+                ui.toggle_value(&mut ed.style.italic, icons::TEXT_ITALIC)
+                    .on_hover_text(T::Italic.get());
+                let mut size = ed.font_size * ed.style.scale;
+                let drag = egui::DragValue::new(&mut size)
+                    .range(1.0..=999.0)
+                    .speed(0.1)
+                    .fixed_decimals(1)
+                    .suffix(" pt");
+                if ui.add(drag).on_hover_text(T::FontSize.get()).changed() && ed.font_size > 0.0 {
+                    // Back to the original size: no change (not a rounding of it).
+                    ed.style.scale = if (size - ed.font_size).abs() < 0.05 {
+                        1.0
+                    } else {
+                        size / ed.font_size
+                    };
+                }
+                ui.color_edit_button_rgb(&mut ed.style.color)
+                    .on_hover_text(T::TextColor.get());
+                if run.in_form() {
+                    ui.label(RichText::new(icons::STACK).color(ACCENT))
+                        .on_hover_text(T::SharedElementHint.get());
+                }
+                ui.separator();
+                if ui.button(icons::CHECK).on_hover_text(T::ApplyEdit.get()).clicked() {
+                    command = Some(true);
+                }
+                if ui.button(icons::X).on_hover_text(T::CancelEdit.get()).clicked() {
+                    command = Some(false);
+                }
+            });
+        });
+    command
+}
+
+fn font_label(font: &FontChoice, run: &TextRun) -> String {
+    match font {
+        FontChoice::Original => T::FontOriginal.fill(&[&run.font_name]),
+        FontChoice::Standard(family) => T::StandardFont.fill(&[&family.name()]),
+        FontChoice::System(family) => family.clone(),
+    }
+}
+
+/// Choice of the font: the original one, a standard PDF font or an installed one.
+fn font_menu(ui: &mut Ui, ed: &mut Editing, run: &TextRun) {
+    egui::ComboBox::from_id_salt("format_font")
+        .selected_text(truncate(&font_label(&ed.style.font, run), 26))
+        .width(180.0)
+        .height(360.0)
+        .show_ui(ui, |ui| {
+            let mut choice = |ui: &mut Ui, font: FontChoice| {
+                let label = font_label(&font, run);
+                ui.selectable_value(&mut ed.style.font, font, label);
+            };
+            choice(ui, FontChoice::Original);
+            ui.separator();
+            for family in StandardFamily::ALL {
+                choice(ui, FontChoice::Standard(family));
+            }
+            ui.separator();
+            for family in fonts::families() {
+                choice(ui, FontChoice::System(family.clone()));
+            }
+        })
+        .response
+        .on_hover_text(T::Font.get());
 }
 
 /// Free the images of pages far from the screen (thumbnails stay and are used

@@ -3,6 +3,7 @@
 mod app;
 mod engine;
 mod fonts;
+mod history;
 mod i18n;
 mod render;
 mod search;

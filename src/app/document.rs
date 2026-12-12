@@ -1,7 +1,8 @@
 //! Opening, saving and editing the document, with undo / redo.
 
-use super::{MAX_UNDO, OpenDoc, PdfEditorApp, Pending};
-use crate::engine::{self, EditOutcome};
+use super::{MAX_UNDO, MAX_UNDO_BYTES, OpenDoc, PdfEditorApp, Pending, UndoEntry};
+use crate::engine::{self, EditOutcome, RunId, Style};
+use crate::history::Patch;
 use crate::i18n::T;
 use crate::search;
 use lopdf::{Document, ObjectId};
@@ -145,9 +146,12 @@ impl PdfEditorApp {
 
     pub(super) fn undo(&mut self) {
         let Some(doc) = &mut self.doc else { return };
-        let Some((prev, page)) = doc.undo.pop() else { return };
-        let cur = std::mem::replace(&mut doc.doc, prev);
-        doc.redo.push((cur, page));
+        let Some(entry) = doc.undo.pop() else { return };
+        let page = entry.page;
+        doc.redo.push(UndoEntry {
+            patch: entry.patch.apply(&mut doc.doc),
+            page,
+        });
         doc.dirty = true;
         self.editing = None;
         self.refresh(page);
@@ -155,37 +159,60 @@ impl PdfEditorApp {
 
     pub(super) fn redo(&mut self) {
         let Some(doc) = &mut self.doc else { return };
-        let Some((next, page)) = doc.redo.pop() else { return };
-        let cur = std::mem::replace(&mut doc.doc, next);
-        doc.undo.push((cur, page));
+        let Some(entry) = doc.redo.pop() else { return };
+        let page = entry.page;
+        doc.undo.push(UndoEntry {
+            patch: entry.patch.apply(&mut doc.doc),
+            page,
+        });
         doc.dirty = true;
         self.editing = None;
         self.refresh(page);
     }
 
-    fn push_undo(doc: &mut OpenDoc, snapshot: Document, page: Option<usize>) {
-        doc.undo.push((snapshot, page));
-        if doc.undo.len() > MAX_UNDO {
-            doc.undo.remove(0);
+    /// Record the change from `before` to the current document. Only the
+    /// objects that changed are kept, and old steps are dropped beyond
+    /// `MAX_UNDO` steps or `MAX_UNDO_BYTES`.
+    fn push_undo(doc: &mut OpenDoc, before: &Document, page: Option<usize>) {
+        let patch = Patch::between(before, &doc.doc);
+        if patch.is_empty() {
+            return;
+        }
+        doc.undo.push(UndoEntry { patch, page });
+        let mut total: usize = doc.undo.iter().map(|e| e.patch.size()).sum();
+        while doc.undo.len() > MAX_UNDO || (total > MAX_UNDO_BYTES && doc.undo.len() > 1) {
+            total -= doc.undo.remove(0).patch.size();
         }
         doc.redo.clear();
         doc.dirty = true;
     }
 
-    pub(super) fn apply_edit(&mut self, page: usize, op_index: usize, text: &str) {
+    pub(super) fn apply_edit(&mut self, page: usize, id: RunId, text: &str, style: Option<&Style>) {
         let Some(doc) = &mut self.doc else { return };
         let before = doc.doc.clone();
-        match engine::replace_run(&mut doc.doc, doc.page_ids[page], op_index, text) {
+        match engine::edit_run(&mut doc.doc, doc.page_ids[page], id, text, style) {
             Ok(outcome) => {
-                Self::push_undo(doc, before, Some(page));
-                self.refresh(Some(page));
-                match outcome {
-                    EditOutcome::SameFont => self.notify(T::TextEdited.get(), false),
-                    EditOutcome::SystemFont(font) => self.notify(T::TextEditedSystemFont.fill(&[&font]), false),
-                    EditOutcome::Substituted(font) => self.notify(T::TextEditedSubstituted.fill(&[&font]), true),
+                Self::push_undo(doc, &before, id.stream.is_none().then_some(page));
+                drop(before);
+                // A form may be drawn on several pages: refresh them all.
+                self.refresh(if id.stream.is_none() { Some(page) } else { None });
+                let (mut msg, warn) = match outcome {
+                    EditOutcome::SameFont => (T::TextEdited.get().to_string(), false),
+                    EditOutcome::SystemFont(font) => (T::TextEditedSystemFont.fill(&[&font]), false),
+                    EditOutcome::Substituted(font) => (T::TextEditedSubstituted.fill(&[&font]), true),
+                    EditOutcome::Styled(font) => (T::TextEditedStyled.fill(&[&font]), false),
+                };
+                if id.stream.is_some() {
+                    msg.push(' ');
+                    msg += T::SharedElementEdited.get();
                 }
+                self.notify(msg, warn);
             }
-            Err(e) => self.notify(e.to_string(), true),
+            Err(e) => {
+                // The edit may have stopped half-way: put the document back.
+                doc.doc = before;
+                self.notify(e.to_string(), true);
+            }
         }
     }
 
@@ -209,7 +236,7 @@ impl PdfEditorApp {
             self.notify(if failed { T::NoReplacementPossible } else { T::NoMatch }.get(), failed);
             return;
         }
-        Self::push_undo(doc, before, None);
+        Self::push_undo(doc, &before, None);
         self.editing = None;
         self.refresh(None);
         let mut msg = T::ReplacedCount.fill(&[&stats.replaced]);

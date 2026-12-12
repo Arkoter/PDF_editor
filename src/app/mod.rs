@@ -13,7 +13,11 @@ mod style;
 mod toolbar;
 mod viewer;
 
-use crate::engine::{PageGeom, TextRun};
+#[cfg(test)]
+mod tests;
+
+use crate::engine::{PageGeom, RunId, Style, TextRun};
+use crate::history::Patch;
 use crate::i18n;
 use crate::render::{Kind, Region, Renderer};
 use eframe::egui::{self, Color32, Frame, Margin, Rect, TextureHandle, Ui, Vec2, vec2};
@@ -25,7 +29,9 @@ use style::apply_style;
 const PAGE_GAP: f32 = 36.0;
 const MARGIN: f32 = 32.0;
 const THUMB_W: f32 = 112.0;
-const MAX_UNDO: usize = 40;
+const MAX_UNDO: usize = 200;
+/// Memory the undo steps may keep (they hold only the objects each edit changed).
+const MAX_UNDO_BYTES: usize = 256 << 20;
 /// Above this size a page is rendered at a lower resolution, and only the
 /// visible part is rendered at full resolution (see `Kind::Detail`).
 const MAX_PAGE_PIXELS: f32 = 6_000_000.0;
@@ -62,8 +68,12 @@ impl PageTex {
     }
 }
 
-/// A page edited by an undoable operation (`None`: possibly all of them).
-type UndoEntry = (Document, Option<usize>);
+/// An undoable change: what restores the document, and the page it changed
+/// (`None`: possibly all of them).
+struct UndoEntry {
+    patch: Patch,
+    page: Option<usize>,
+}
 
 struct OpenDoc {
     path: Option<PathBuf>,
@@ -88,17 +98,29 @@ impl OpenDoc {
         self.page_ids.len()
     }
 
-    fn run(&self, page: usize, op_index: usize) -> Option<&TextRun> {
-        self.runs.get(page)?.iter().find(|r| r.op_index == op_index)
+    fn run(&self, page: usize, id: RunId) -> Option<&TextRun> {
+        self.runs.get(page)?.iter().find(|r| r.id == id)
     }
 }
 
 struct Editing {
     page: usize,
-    op_index: usize,
+    id: RunId,
     text: String,
     original: String,
+    /// Look chosen in the formatting bar, and the look of the run.
+    style: Style,
+    original_style: Style,
+    /// Size of the run, in points (the bar shows it multiplied by `style.scale`).
+    font_size: f64,
     request_focus: bool,
+}
+
+impl Editing {
+    /// The new look of the text, if it was changed.
+    fn changed_style(&self) -> Option<Style> {
+        (self.style != self.original_style).then(|| self.style.clone())
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -115,11 +137,22 @@ enum Pending {
 
 /// Requests made while drawing, carried out at the end of the frame.
 enum Action {
-    StartEdit { page: usize, op_index: usize },
-    ApplyEdit { page: usize, op_index: usize, text: String },
+    StartEdit {
+        page: usize,
+        id: RunId,
+    },
+    ApplyEdit {
+        page: usize,
+        id: RunId,
+        text: String,
+        style: Option<Style>,
+    },
     CancelEdit,
     GoToPage(usize),
-    GoToRun { page: usize, op_index: usize },
+    GoToRun {
+        page: usize,
+        id: RunId,
+    },
 }
 
 struct Toast {
@@ -137,11 +170,12 @@ pub struct PdfEditorApp {
     last_zoom: f32,
     zoom_changed_at: f64,
     show_boxes: bool,
-    /// Width the toolbar buttons take with their labels (measured), to know when to switch to icons only.
-    toolbar_full_width: f32,
+    /// Width the toolbar buttons take at each `toolbar::Density` (measured; 0: not yet),
+    /// to show as many labels as fit.
+    toolbar_widths: [f32; 3],
     dark: bool,
     editing: Option<Editing>,
-    selected: Option<(usize, usize)>,
+    selected: Option<(usize, RunId)>,
     hover_info: Option<String>,
     current_page: usize,
     scroll_offset: Vec2,
@@ -176,7 +210,7 @@ impl PdfEditorApp {
             last_zoom: 1.0,
             zoom_changed_at: 0.0,
             show_boxes: false,
-            toolbar_full_width: 0.0,
+            toolbar_widths: [0.0; 3],
             dark,
             editing: None,
             selected: None,
@@ -214,13 +248,16 @@ impl PdfEditorApp {
         let actions = std::mem::take(&mut self.actions);
         // Apply edits first: starting a new edit must see the updated page.
         let mut edited_pages = HashSet::new();
+        let mut edited_all = false;
         for a in &actions {
-            if let Action::ApplyEdit { page, op_index, text } = a {
-                let changed = self.editing.as_ref().is_some_and(|e| e.original != *text);
+            if let Action::ApplyEdit { page, id, text, style } = a {
+                let changed = self.editing.as_ref().is_some_and(|e| e.original != *text) || style.is_some();
                 self.editing = None;
                 if changed {
-                    self.apply_edit(*page, *op_index, text);
+                    self.apply_edit(*page, *id, text, style.as_ref());
                     edited_pages.insert(*page);
+                    // A form may be drawn on any page.
+                    edited_all |= id.stream.is_some();
                 }
             }
         }
@@ -228,11 +265,11 @@ impl PdfEditorApp {
             match a {
                 Action::ApplyEdit { .. } => {}
                 Action::CancelEdit => self.editing = None,
-                Action::StartEdit { page, op_index } => {
-                    if edited_pages.contains(&page) {
+                Action::StartEdit { page, id } => {
+                    if edited_all || edited_pages.contains(&page) {
                         continue; // operator indices may have moved: click again
                     }
-                    let Some(run) = self.doc.as_ref().and_then(|d| d.run(page, op_index)) else {
+                    let Some(run) = self.doc.as_ref().and_then(|d| d.run(page, id)) else {
                         continue;
                     };
                     if !run.editable {
@@ -240,25 +277,30 @@ impl PdfEditorApp {
                         continue;
                     }
                     let text = run.text.clone();
-                    self.selected = Some((page, op_index));
+                    let style = Style::of(run);
+                    let font_size = run.font_size;
+                    self.selected = Some((page, id));
                     self.editing = Some(Editing {
                         page,
-                        op_index,
+                        id,
                         original: text.clone(),
                         text,
+                        original_style: style.clone(),
+                        style,
+                        font_size,
                         request_focus: true,
                     });
                 }
                 Action::GoToPage(p) => {
                     self.pending_scroll = Some(self.page_top(p) - MARGIN / 2.0);
                 }
-                Action::GoToRun { page, op_index } => {
+                Action::GoToRun { page, id } => {
                     let Some(doc) = &self.doc else { continue };
-                    if let Some(run) = doc.run(page, op_index) {
+                    if let Some(run) = doc.run(page, id) {
                         let r = doc.geoms[page].rect_to_view(run.bbox);
                         let y = self.page_top(page) + r[1] as f32 * self.zoom;
                         self.pending_scroll = Some((y - 160.0).max(0.0));
-                        self.selected = Some((page, op_index));
+                        self.selected = Some((page, id));
                     }
                 }
             }

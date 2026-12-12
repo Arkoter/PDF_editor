@@ -111,16 +111,10 @@ impl PdfEditorApp {
         }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for run in runs {
-                let selected = self.selected == Some((page, run.op_index));
+                let selected = self.selected == Some((page, run.id));
                 if run_row(ui, run, selected).clicked() {
-                    self.actions.push(Action::GoToRun {
-                        page,
-                        op_index: run.op_index,
-                    });
-                    self.actions.push(Action::StartEdit {
-                        page,
-                        op_index: run.op_index,
-                    });
+                    self.actions.push(Action::GoToRun { page, id: run.id });
+                    self.actions.push(Action::StartEdit { page, id: run.id });
                 }
             }
         });
@@ -175,7 +169,7 @@ impl PdfEditorApp {
         ui.add_space(4.0);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for (page, run) in results {
-                let selected = self.selected == Some((page, run.op_index));
+                let selected = self.selected == Some((page, run.id));
                 let resp = Frame::new()
                     .inner_margin(Margin::symmetric(8, 6))
                     .corner_radius(6)
@@ -193,10 +187,7 @@ impl PdfEditorApp {
                     .interact(Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 if resp.clicked() {
-                    self.actions.push(Action::GoToRun {
-                        page,
-                        op_index: run.op_index,
-                    });
+                    self.actions.push(Action::GoToRun { page, id: run.id });
                 }
                 ui.add_space(2.0);
             }
@@ -238,6 +229,8 @@ fn run_row(ui: &mut Ui, run: &TextRun, selected: bool) -> egui::Response {
         FontId::proportional(10.0),
         v.weak_text_color(),
     );
+    // Named after the text, for screen readers (and the interface tests).
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, run.editable, &run.text));
     resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&run.text)
 }
 

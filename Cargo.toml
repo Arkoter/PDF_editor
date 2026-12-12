@@ -13,6 +13,9 @@ subsetter = "0.2"
 sys-locale = "0.3"
 ttf-parser = "0.25"
 
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe"] }
+
 # Dependencies (PDF parsing and rasterization) are always compiled with full
 # optimizations: unoptimized, rendering a page is 10-30x slower.
 [profile.dev]

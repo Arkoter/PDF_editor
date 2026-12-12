@@ -139,6 +139,14 @@ texts! {
         fr: "Police d'origine incomplète et introuvable sur le système : texte réécrit avec {} (police proche).",
         en: "The original font is incomplete and not installed: text rewritten with {} (a similar font)."
     }
+    TextEditedStyled {
+        fr: "Texte modifié (police {}).",
+        en: "Text changed (font {})."
+    }
+    SharedElementEdited {
+        fr: "Élément réutilisé : modifié partout où il apparaît.",
+        en: "Reused element: changed everywhere it appears."
+    }
     NoReplacementPossible { fr: "Aucun remplacement possible.", en: "No replacement was possible." }
     NoMatch { fr: "Aucune occurrence trouvée.", en: "No match found." }
     ReplacedCount { fr: "{} texte(s) modifié(s)", en: "{} text(s) changed" }
@@ -186,7 +194,26 @@ texts! {
     StatusNoDocument { fr: "Aucun document", en: "No document" }
     PageOf { fr: "Page {} / {}", en: "Page {} / {}" }
     TextBoxCount { fr: "{} zones de texte", en: "{} text boxes" }
+    SharedElement {
+        fr: "élément réutilisé",
+        en: "reused element"
+    }
     NotEditable { fr: "non modifiable", en: "not editable" }
+
+    // Formatting bar
+    Font { fr: "Police", en: "Font" }
+    FontOriginal { fr: "Police d'origine ({})", en: "Original font ({})" }
+    StandardFont { fr: "{} (standard)", en: "{} (standard)" }
+    Bold { fr: "Gras", en: "Bold" }
+    Italic { fr: "Italique", en: "Italic" }
+    FontSize { fr: "Taille", en: "Size" }
+    TextColor { fr: "Couleur du texte", en: "Text colour" }
+    ApplyEdit { fr: "Valider (Entrée)", en: "Apply (Enter)" }
+    CancelEdit { fr: "Annuler (Échap)", en: "Cancel (Esc)" }
+    SharedElementHint {
+        fr: "Élément réutilisé (en-tête, pied de page, logo…) : la modification s'appliquera partout où il apparaît.",
+        en: "Reused element (header, footer, logo…): the change will apply everywhere it appears."
+    }
 
     // Side panel
     TabPageTexts { fr: "Textes de la page", en: "Page texts" }

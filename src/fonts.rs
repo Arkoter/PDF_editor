@@ -160,6 +160,32 @@ pub fn find(base: &str) -> Option<&'static SystemFont> {
         .find(|f| f.bold == bold && f.italic == italic && f.families.iter().any(|fam| strip_decorations(fam) == family))
 }
 
+/// Names of the installed font families, sorted, without duplicates.
+pub fn families() -> &'static [String] {
+    static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let mut names: Vec<String> = system_fonts()
+            .iter()
+            .filter_map(|f| f.families.first().cloned())
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
+    })
+}
+
+/// The face of `family` closest to the requested weight and slant.
+pub fn face(family: &str, bold: bool, italic: bool) -> Option<&'static SystemFont> {
+    system_fonts()
+        .iter()
+        .filter(|f| f.families.iter().any(|fam| fam.eq_ignore_ascii_case(family)))
+        .min_by_key(|f| {
+            // Weight and slant first; then the plainest face (no "Light", "Condensed"…).
+            let style = (f.bold != bold) as usize * 2 + (f.italic != italic) as usize;
+            (style, f.full_name.len())
+        })
+}
+
 /// Embed in `doc` a subset of `font` containing the characters of `text`.
 /// Returns the font object and the encoded text, or `None` when the font
 /// cannot draw some of the characters.
