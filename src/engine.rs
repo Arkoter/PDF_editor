@@ -7,6 +7,7 @@
 //! characters (for example a subset font), the original glyphs are removed and
 //! the new text is drawn on top with a similar standard PDF font.
 
+use crate::i18n::T;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, StringFormat};
 use std::collections::{BTreeMap, HashMap};
@@ -132,7 +133,7 @@ impl PageGeom {
     }
 
     /// Map a point in PDF user space to view space (points, origin top-left).
-    pub fn to_view(&self, x: f64, y: f64) -> (f64, f64) {
+    pub fn to_view(self, x: f64, y: f64) -> (f64, f64) {
         let (w, h) = self.base_size();
         let u = x - self.x0;
         let v = h - (y - self.y0);
@@ -212,11 +213,11 @@ pub fn page_geom(doc: &Document, page_id: ObjectId) -> PageGeom {
 
 /// Widths (Helvetica AFM) of the printable ASCII characters 32..=126.
 const HELVETICA_WIDTHS: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
-    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
-    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
-    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
-    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833,
+    722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556,
+    556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334,
+    260, 334, 584,
 ];
 
 /// Approximate width (fraction of an em) of a glyph of a standard font that
@@ -303,8 +304,7 @@ impl FontInfo {
                                 i += 2;
                             }
                             Some(o) => {
-                                let (Some(last), Some(v)) = (num(o), w.get(i + 2).and_then(|o| num(o)))
-                                else {
+                                let (Some(last), Some(v)) = (num(o), w.get(i + 2).and_then(|o| num(o))) else {
                                     break;
                                 };
                                 for c in first as u32..=(last as u32).min(first as u32 + 65535) {
@@ -344,9 +344,8 @@ impl FontInfo {
             }
         }
 
-        let embedded = fd.is_some_and(|fd| {
-            fd.has(b"FontFile") || fd.has(b"FontFile2") || fd.has(b"FontFile3")
-        }) || subtype == "Type3";
+        let embedded = fd.is_some_and(|fd| fd.has(b"FontFile") || fd.has(b"FontFile2") || fd.has(b"FontFile3"))
+            || subtype == "Type3";
         let program = fd
             .and_then(|fd| dict_get(doc, fd, b"FontFile2"))
             .and_then(|o| o.as_stream().ok())
@@ -379,7 +378,13 @@ impl FontInfo {
         if self.two_byte {
             bytes
                 .chunks(2)
-                .map(|c| if c.len() == 2 { (c[0] as u32) << 8 | c[1] as u32 } else { c[0] as u32 })
+                .map(|c| {
+                    if c.len() == 2 {
+                        (c[0] as u32) << 8 | c[1] as u32
+                    } else {
+                        c[0] as u32
+                    }
+                })
                 .collect()
         } else {
             bytes.iter().map(|b| *b as u32).collect()
@@ -400,30 +405,34 @@ impl FontInfo {
     /// embedded program when possible; otherwise a guess: subset fonts usually
     /// give a width of 0 to the glyphs that were left out.
     fn glyph(&self, code: u32, ch: Option<char>) -> Glyph {
-        if let Some(program) = &self.program {
-            if !self.two_byte || self.cid_identity {
-                match crate::fonts::program_glyph(program, self.cid_identity, code, ch) {
-                    Some(None) => return Glyph::Missing,
-                    Some(Some(advance)) => {
-                        if !self.has_widths {
-                            return Glyph::Present;
-                        }
-                        // The glyph is there, but a subset often declares a
-                        // width of 0 (or none) for the codes it did not use.
-                        return match self.widths.get(&code) {
-                            Some(w) if *w > 0.0 => Glyph::Present,
-                            Some(_) if self.two_byte => Glyph::Missing,
-                            _ => Glyph::NeedsWidth(advance),
-                        };
+        if let Some(program) = &self.program
+            && (!self.two_byte || self.cid_identity)
+        {
+            match crate::fonts::program_glyph(program, self.cid_identity, code, ch) {
+                Some(None) => return Glyph::Missing,
+                Some(Some(advance)) => {
+                    if !self.has_widths {
+                        return Glyph::Present;
                     }
-                    None => {}
+                    // The glyph is there, but a subset often declares a
+                    // width of 0 (or none) for the codes it did not use.
+                    return match self.widths.get(&code) {
+                        Some(w) if *w > 0.0 => Glyph::Present,
+                        Some(_) if self.two_byte => Glyph::Missing,
+                        _ => Glyph::NeedsWidth(advance),
+                    };
                 }
+                None => {}
             }
         }
         if !self.embedded || self.two_byte || !self.has_widths {
             return Glyph::Present;
         }
-        if self.widths.get(&code).is_some_and(|w| *w > 0.0) { Glyph::Present } else { Glyph::Missing }
+        if self.widths.get(&code).is_some_and(|w| *w > 0.0) {
+            Glyph::Present
+        } else {
+            Glyph::Missing
+        }
     }
 
     /// Display name without the subset prefix (`ABCDEF+Arial` → `Arial`).
@@ -438,13 +447,17 @@ impl FontInfo {
 /// The standard PDF font closest in style to `base`.
 fn similar_standard_font(base: &str) -> &'static str {
     let b = base.to_ascii_lowercase();
-    let bold = ["bold", "black", "heavy", "semibold", "demi"].iter().any(|k| b.contains(k));
+    let bold = ["bold", "black", "heavy", "semibold", "demi"]
+        .iter()
+        .any(|k| b.contains(k));
     let italic = b.contains("italic") || b.contains("oblique");
     let family = if b.contains("courier") || b.contains("mono") || b.contains("consol") {
         2
     } else if b.contains("times")
         || (b.contains("serif") && !b.contains("sans"))
-        || ["georgia", "garamond", "cambria", "minion", "palatino", "baskerville"].iter().any(|k| b.contains(k))
+        || ["georgia", "garamond", "cambria", "minion", "palatino", "baskerville"]
+            .iter()
+            .any(|k| b.contains(k))
     {
         1
     } else {
@@ -646,10 +659,8 @@ fn analyze(doc: &Document, page_id: ObjectId, ops: &[Operation]) -> Analysis {
                             if let Some(f) = font {
                                 for code in f.info.codes(bytes) {
                                     let space = !f.info.two_byte && code == 32;
-                                    advance += (f.info.width(code) * gs.fs
-                                        + gs.tc
-                                        + if space { gs.tw } else { 0.0 })
-                                        * gs.th;
+                                    advance +=
+                                        (f.info.width(code) * gs.fs + gs.tc + if space { gs.tw } else { 0.0 }) * gs.th;
                                 }
                                 match f.encoding.as_ref().map(|e| e.bytes_to_string(bytes)) {
                                     Some(Ok(s)) => text.push_str(&s),
@@ -742,12 +753,16 @@ fn merge_runs(raw: Vec<TextRun>) -> Vec<TextRun> {
                 && group.ctm == run.ctm
                 && (group.th - run.th).abs() < 1e-6
                 && (group.rise - run.rise).abs() < 1e-6
-                && group.tm.0[..4].iter().zip(&run.tm.0[..4]).all(|(a, b)| (a - b).abs() < 1e-6)
+                && group.tm.0[..4]
+                    .iter()
+                    .zip(&run.tm.0[..4])
+                    .all(|(a, b)| (a - b).abs() < 1e-6)
                 && format!("{:?}", group.fill_ops) == format!("{:?}", run.fill_ops);
             // Offset of the new piece from the end of the previous one, in text space.
             let gap = run.tm.0[..4].iter().all(|v| v.is_finite()).then(|| {
                 let lin = Mat([run.tm.0[0], run.tm.0[1], run.tm.0[2], run.tm.0[3], 0.0, 0.0]);
-                lin.inverse().map(|inv| inv.apply(run.tm.0[4] - end.0[4], run.tm.0[5] - end.0[5]))
+                lin.inverse()
+                    .map(|inv| inv.apply(run.tm.0[4] - end.0[4], run.tm.0[5] - end.0[5]))
             });
             if let (true, Some(Some((gx, gy)))) = (same_style, gap) {
                 let em = run.fs.abs().max(1e-6);
@@ -775,9 +790,41 @@ fn merge_runs(raw: Vec<TextRun>) -> Vec<TextRun> {
     out
 }
 
+/// Most a page's content may decode to: protects against decompression bombs.
+const MAX_CONTENT_SIZE: usize = 256 << 20;
+
+/// The decoded operators of a page (all its content streams, in order).
+///
+/// Unlike `Document::get_and_decode_page_content`, a stream declaring an empty
+/// filter list (`/Filter []`) is read as it is: lopdf decodes it to nothing,
+/// which hid all the text of such pages.
+fn page_content(doc: &Document, page_id: ObjectId) -> Result<Content, lopdf::Error> {
+    let mut data = Vec::new();
+    for id in doc.get_page_contents(page_id) {
+        let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let remaining = MAX_CONTENT_SIZE.saturating_sub(data.len());
+        if stream.filters().is_ok_and(|f| f.is_empty()) {
+            data.extend_from_slice(&stream.content);
+        } else {
+            match stream.decompressed_content_with_limit(remaining) {
+                Ok(d) => data.extend_from_slice(&d),
+                Err(e @ lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })) => {
+                    return Err(e);
+                }
+                // Unknown or broken filter: the raw bytes may still be readable.
+                Err(_) => data.extend_from_slice(&stream.content),
+            }
+        }
+        data.push(b'\n');
+    }
+    Content::decode(&data)
+}
+
 /// All the text runs of a page, in content-stream order.
 pub fn page_runs(doc: &Document, page_id: ObjectId) -> Vec<TextRun> {
-    match doc.get_and_decode_page_content(page_id) {
+    match page_content(doc, page_id) {
         Ok(content) => merge_runs(analyze(doc, page_id, &content.operations).runs),
         Err(_) => Vec::new(),
     }
@@ -786,6 +833,46 @@ pub fn page_runs(doc: &Document, page_id: ObjectId) -> Vec<TextRun> {
 // ---------------------------------------------------------------------------
 // Editing
 // ---------------------------------------------------------------------------
+
+/// Why the document could not be changed or written.
+#[derive(Debug)]
+pub enum EngineError {
+    UnreadableContent(lopdf::Error),
+    /// The run to edit is not on the page any more.
+    RunGone,
+    CannotWriteContent(lopdf::Error),
+    PageNotFound(lopdf::Error),
+    /// Another problem in the structure of the document.
+    Pdf(lopdf::Error),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::UnreadableContent(e) => f.write_str(&T::ErrUnreadableContent.fill(&[e])),
+            EngineError::RunGone => f.write_str(T::ErrRunGone.get()),
+            EngineError::CannotWriteContent(e) => f.write_str(&T::ErrCannotWriteContent.fill(&[e])),
+            EngineError::PageNotFound(e) => f.write_str(&T::ErrPageNotFound.fill(&[e])),
+            EngineError::Pdf(e) => e.fmt(f),
+            EngineError::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<lopdf::Error> for EngineError {
+    fn from(e: lopdf::Error) -> Self {
+        EngineError::Pdf(e)
+    }
+}
+
+impl From<std::io::Error> for EngineError {
+    fn from(e: std::io::Error) -> Self {
+        EngineError::Io(e)
+    }
+}
 
 /// How a replacement was done.
 #[derive(Debug, Clone, PartialEq)]
@@ -806,22 +893,20 @@ pub fn replace_run(
     page_id: ObjectId,
     op_index: usize,
     new_text: &str,
-) -> Result<EditOutcome, String> {
-    let content = doc
-        .get_and_decode_page_content(page_id)
-        .map_err(|e| format!("Contenu de page illisible : {e}"))?;
+) -> Result<EditOutcome, EngineError> {
+    let content = page_content(doc, page_id).map_err(EngineError::UnreadableContent)?;
     let mut ops = content.operations;
     let analysis = analyze(doc, page_id, &ops);
     let group = merge_runs(analysis.runs.clone())
         .into_iter()
         .find(|r| r.op_index == op_index)
-        .ok_or("Ce texte n'existe plus sur la page.")?;
+        .ok_or(EngineError::RunGone)?;
     let run = analysis
         .runs
         .iter()
         .find(|r| r.op_index == op_index)
         .cloned()
-        .ok_or("Ce texte n'existe plus sur la page.")?;
+        .ok_or(EngineError::RunGone)?;
 
     // The whole text goes into the first piece: empty the other ones.
     for &i in &group.ops[1..] {
@@ -852,7 +937,11 @@ pub fn replace_run(
             }
             let mut fixes = BTreeMap::new();
             for c in f.info.codes(&bytes) {
-                let code_bytes = if f.info.two_byte { (c as u16).to_be_bytes().to_vec() } else { vec![c as u8] };
+                let code_bytes = if f.info.two_byte {
+                    (c as u16).to_be_bytes().to_vec()
+                } else {
+                    vec![c as u8]
+                };
                 let ch = enc.bytes_to_string(&code_bytes).ok().and_then(|s| s.chars().next());
                 match f.info.glyph(c, ch) {
                     Glyph::Missing => return None,
@@ -871,7 +960,11 @@ pub fn replace_run(
     });
 
     if let Some((bytes, two_byte, _)) = same_font_bytes {
-        let format = if run.hex || two_byte { StringFormat::Hexadecimal } else { StringFormat::Literal };
+        let format = if run.hex || two_byte {
+            StringFormat::Hexadecimal
+        } else {
+            StringFormat::Literal
+        };
         let string = Object::String(bytes, format);
         let op = &mut ops[op_index];
         match op.operator.as_str() {
@@ -891,16 +984,26 @@ pub fn replace_run(
     //    font taken from the system if installed, else a similar standard font.
     let original_name = {
         let fonts = load_fonts(doc, page_id);
-        fonts.get(&run.font_key).map(|f| f.info.base_name.clone()).unwrap_or_default()
+        fonts
+            .get(&run.font_key)
+            .map(|f| f.info.base_name.clone())
+            .unwrap_or_default()
     };
-    let system = crate::fonts::find(&original_name)
-        .and_then(|sf| Some((sf, crate::fonts::embed(doc, sf, new_text)?)));
+    let system = crate::fonts::find(&original_name).and_then(|sf| Some((sf, crate::fonts::embed(doc, sf, new_text)?)));
     let (font_key, bytes, outcome) = match system {
         Some((sf, (font_id, bytes))) => {
             let key = format!("PEdS{}", font_id.0).into_bytes();
             add_font_resource(doc, page_id, &key, font_id)?;
-            let name = if sf.full_name.is_empty() { sf.ps_name.clone() } else { sf.full_name.clone() };
-            (key, Object::String(bytes, StringFormat::Hexadecimal), EditOutcome::SystemFont(name))
+            let name = if sf.full_name.is_empty() {
+                sf.ps_name.clone()
+            } else {
+                sf.full_name.clone()
+            };
+            (
+                key,
+                Object::String(bytes, StringFormat::Hexadecimal),
+                EditOutcome::SystemFont(name),
+            )
         }
         None => {
             let base14 = similar_standard_font(&original_name);
@@ -916,12 +1019,20 @@ pub fn replace_run(
                     bytes.push(b'?');
                 }
             }
-            (key, Object::String(bytes, StringFormat::Literal), EditOutcome::Substituted(base14.to_string()))
+            (
+                key,
+                Object::String(bytes, StringFormat::Literal),
+                EditOutcome::Substituted(base14.to_string()),
+            )
         }
     };
 
     let scale = run.fs * run.th;
-    let skip = if scale.abs() > 1e-9 { -run.advance * 1000.0 / scale } else { 0.0 };
+    let skip = if scale.abs() > 1e-9 {
+        -run.advance * 1000.0 / scale
+    } else {
+        0.0
+    };
     let skip_op = Operation::new("TJ", vec![Object::Array(vec![real(skip)])]);
     let original = ops[op_index].clone();
     let replacement = match original.operator.as_str() {
@@ -990,7 +1101,12 @@ fn set_widths(
     if two_byte {
         let desc_id = {
             let font = doc.get_dictionary(font_id).ok()?;
-            dict_get(doc, font, b"DescendantFonts")?.as_array().ok()?.first()?.as_reference().ok()?
+            dict_get(doc, font, b"DescendantFonts")?
+                .as_array()
+                .ok()?
+                .first()?
+                .as_reference()
+                .ok()?
         };
         let mut extra = Vec::new();
         for (code, w) in fixes {
@@ -1046,23 +1162,21 @@ fn set_widths(
 
 /// Replace the page's content with `ops`, in a fresh (compressed) stream so
 /// that streams shared with other pages are left untouched.
-fn write_content(doc: &mut Document, page_id: ObjectId, ops: Vec<Operation>) -> Result<(), String> {
+fn write_content(doc: &mut Document, page_id: ObjectId, ops: Vec<Operation>) -> Result<(), EngineError> {
     let data = Content { operations: ops }
         .encode()
-        .map_err(|e| format!("Impossible d'écrire le contenu : {e}"))?;
+        .map_err(EngineError::CannotWriteContent)?;
     let mut stream = lopdf::Stream::new(Dictionary::new(), data);
     let _ = stream.compress();
     let id = doc.add_object(stream);
-    let page = doc
-        .get_dictionary_mut(page_id)
-        .map_err(|e| format!("Page introuvable : {e}"))?;
+    let page = doc.get_dictionary_mut(page_id).map_err(EngineError::PageNotFound)?;
     page.set("Contents", Object::Reference(id));
     Ok(())
 }
 
 /// Make sure the page resources contain the standard font `base`; return its
 /// resource name.
-fn ensure_standard_font(doc: &mut Document, page_id: ObjectId, base: &str) -> Result<Vec<u8>, String> {
+fn ensure_standard_font(doc: &mut Document, page_id: ObjectId, base: &str) -> Result<Vec<u8>, EngineError> {
     let key = format!("PEd{}", base.replace('-', "")).into_bytes();
     if doc.get_page_fonts(page_id).unwrap_or_default().contains_key(&key) {
         return Ok(key);
@@ -1078,14 +1192,9 @@ fn ensure_standard_font(doc: &mut Document, page_id: ObjectId, base: &str) -> Re
 }
 
 /// Register the font object `font_id` in the page resources under the name `key`.
-fn add_font_resource(doc: &mut Document, page_id: ObjectId, key: &[u8], font_id: ObjectId) -> Result<(), String> {
+fn add_font_resource(doc: &mut Document, page_id: ObjectId, key: &[u8], font_id: ObjectId) -> Result<(), EngineError> {
     // Make sure the page has its own /Resources (they may be inherited).
-    let own = doc
-        .get_dictionary(page_id)
-        .map_err(|e| e.to_string())?
-        .get(b"Resources")
-        .ok()
-        .cloned();
+    let own = doc.get_dictionary(page_id)?.get(b"Resources").ok().cloned();
     let res_ref = match own {
         Some(Object::Reference(id)) => Some(id),
         Some(Object::Dictionary(_)) => None,
@@ -1094,8 +1203,7 @@ fn add_font_resource(doc: &mut Document, page_id: ObjectId, key: &[u8], font_id:
                 .and_then(|o| o.as_dict().ok())
                 .cloned()
                 .unwrap_or_default();
-            doc.get_dictionary_mut(page_id)
-                .map_err(|e| e.to_string())?
+            doc.get_dictionary_mut(page_id)?
                 .set("Resources", Object::Dictionary(inherited_res));
             None
         }
@@ -1105,15 +1213,13 @@ fn add_font_resource(doc: &mut Document, page_id: ObjectId, key: &[u8], font_id:
         let res = match res_ref {
             Some(id) => doc.get_dictionary(id),
             None => doc.get_dictionary(page_id).and_then(|p| p.get(b"Resources")?.as_dict()),
-        }
-        .map_err(|e| e.to_string())?;
+        }?;
         res.get(b"Font").ok().cloned()
     };
 
     match font_entry {
         Some(Object::Reference(fid)) => {
-            doc.get_dictionary_mut(fid)
-                .map_err(|e| e.to_string())?
+            doc.get_dictionary_mut(fid)?
                 .set(key.to_vec(), Object::Reference(font_id));
         }
         other => {
@@ -1127,8 +1233,7 @@ fn add_font_resource(doc: &mut Document, page_id: ObjectId, key: &[u8], font_id:
                 None => doc
                     .get_dictionary_mut(page_id)
                     .and_then(|p| p.get_mut(b"Resources")?.as_dict_mut()),
-            }
-            .map_err(|e| e.to_string())?;
+            }?;
             res.set("Font", Object::Dictionary(fonts));
         }
     }
@@ -1136,21 +1241,21 @@ fn add_font_resource(doc: &mut Document, page_id: ObjectId, key: &[u8], font_id:
 }
 
 /// Serialize the document to bytes.
-pub fn to_bytes(doc: &Document) -> Result<Vec<u8>, String> {
+pub fn to_bytes(doc: &Document) -> Result<Vec<u8>, EngineError> {
     let mut copy = doc.clone();
     let mut out = Vec::new();
-    copy.save_to(&mut out).map_err(|e| e.to_string())?;
+    copy.save_to(&mut out)?;
     Ok(out)
 }
 
 /// Clean up and save the document to `path`.
-pub fn save(doc: &Document, path: &std::path::Path) -> Result<(), String> {
+pub fn save(doc: &Document, path: &std::path::Path) -> Result<(), EngineError> {
     let mut copy = doc.clone();
     copy.prune_objects();
     copy.compress();
     let mut out = Vec::new();
-    copy.save_to(&mut out).map_err(|e| e.to_string())?;
-    std::fs::write(path, out).map_err(|e| e.to_string())
+    copy.save_to(&mut out)?;
+    Ok(std::fs::write(path, out)?)
 }
 
 #[cfg(test)]
@@ -1217,66 +1322,25 @@ mod tests {
         assert_eq!(page_runs(&reloaded, page)[0].text, "Salut à tous");
     }
 
-    /// Manual check on a real file: `PDF_IN=a.pdf PDF_OUT=dir cargo test real_pdf -- --ignored`.
-    /// Edits the first run, renders page 1 with every detected box drawn in red.
+    /// lopdf decodes a stream with `/Filter []` to nothing: its text must still be found.
     #[test]
-    #[ignore]
-    fn real_pdf() {
-        use hayro::hayro_syntax::Pdf;
-        let input = std::env::var("PDF_IN").unwrap();
-        let out = std::path::PathBuf::from(std::env::var("PDF_OUT").unwrap());
-        let mut doc = Document::load(&input).unwrap();
-        let page = *doc.get_pages().values().next().unwrap();
-        let runs = page_runs(&doc, page);
-        println!("{} runs", runs.len());
-        for r in runs.iter().take(12) {
-            println!("{:?} | {} {:.1}pt | {:?}", r.text, r.font_name, r.font_size, r.bbox);
-        }
-        let target = runs.iter().find(|r| r.editable && r.text.len() > 3).unwrap();
-        println!("edit {:?} -> {:?}", target.text,
-            replace_run(&mut doc, page, target.op_index, "Guide d’utilisation — ÉTÉ 2026").unwrap());
-        let runs = page_runs(&doc, page);
-        if let Some(merged) = runs.iter().find(|r| r.ops.len() > 1 && r.editable) {
-            let new = merged.text.to_uppercase();
-            println!("edit merged {:?} ({} pieces) -> {:?}", merged.text, merged.ops.len(),
-                replace_run(&mut doc, page, merged.op_index, &new).unwrap());
-            assert!(page_runs(&doc, page).iter().any(|r| r.text == new));
-        }
-        let runs = page_runs(&doc, page);
-        let geom = page_geom(&doc, page);
-        let bytes = to_bytes(&doc).unwrap();
-        save(&doc, &out.join("edited.pdf")).unwrap();
-
-        let pdf = Pdf::new(std::sync::Arc::new(bytes)).unwrap();
-        let scale = 2.0;
-        let mut pix = hayro::render(
-            &pdf.pages()[0],
-            &hayro::RenderCache::new(),
-            &Default::default(),
-            &Default::default(),
-            &hayro::PixmapSettings { x_scale: scale, y_scale: scale, bg_color: hayro::vello_cpu::color::palette::css::WHITE },
+    fn reads_streams_with_an_empty_filter_list() {
+        let (mut doc, page) = sample();
+        let content_id = doc.get_page_contents(page)[0];
+        let stream = doc.get_object_mut(content_id).unwrap().as_stream_mut().unwrap();
+        stream.dict.set("Filter", Object::Array(vec![]));
+        assert!(
+            doc.get_and_decode_page_content(page).unwrap().operations.is_empty(),
+            "lopdf was fixed"
         );
-        let (w, h) = (pix.width() as i64, pix.height() as i64);
-        let data = pix.data_as_u8_slice_mut();
-        let mut put = |x: f64, y: f64| {
-            let (x, y) = ((x * scale as f64) as i64, (y * scale as f64) as i64);
-            if x >= 0 && y >= 0 && x < w && y < h {
-                let i = ((y * w + x) * 4) as usize;
-                data[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
-            }
-        };
-        for r in &runs {
-            let v = geom.rect_to_view(r.bbox);
-            let mut t = 0.0;
-            while t <= 1.0 {
-                put(v[0] + (v[2] - v[0]) * t, v[1]);
-                put(v[0] + (v[2] - v[0]) * t, v[3]);
-                put(v[0], v[1] + (v[3] - v[1]) * t);
-                put(v[2], v[1] + (v[3] - v[1]) * t);
-                t += 0.002;
-            }
-        }
-        std::fs::write(out.join("page1.png"), pix.into_png().unwrap()).unwrap();
+        let runs = page_runs(&doc, page);
+        assert_eq!(texts_of(&runs), ["Bonjour le monde"]);
+        replace_run(&mut doc, page, runs[0].op_index, "Salut").unwrap();
+        assert_eq!(texts_of(&page_runs(&doc, page)), ["Salut"]);
+    }
+
+    fn texts_of(runs: &[TextRun]) -> Vec<&str> {
+        runs.iter().map(|r| r.text.as_str()).collect()
     }
 
     #[test]

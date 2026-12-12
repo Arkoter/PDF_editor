@@ -104,7 +104,10 @@ fn scan() -> Vec<SystemFont> {
 }
 
 fn norm(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
 }
 
 /// Remove the decorations producers add to names: `ArialMT`, `TimesNewRomanPS-BoldMT`.
@@ -131,7 +134,10 @@ pub fn find(base: &str) -> Option<&'static SystemFont> {
     let fonts = system_fonts();
     let wanted = norm(base);
     // 1. Same PostScript or full name ("Calibri-Bold" / "Calibri Bold").
-    if let Some(f) = fonts.iter().find(|f| norm(&f.ps_name) == wanted || norm(&f.full_name) == wanted) {
+    if let Some(f) = fonts
+        .iter()
+        .find(|f| norm(&f.ps_name) == wanted || norm(&f.full_name) == wanted)
+    {
         return Some(f);
     }
     // 2. Same names without decorations ("Arial,Bold" / "Arial-BoldMT").
@@ -144,12 +150,14 @@ pub fn find(base: &str) -> Option<&'static SystemFont> {
     }
     // 3. Same family with the same weight and slant.
     let lower = base.to_ascii_lowercase();
-    let bold = ["bold", "black", "heavy", "semibold", "demi"].iter().any(|k| lower.contains(k));
+    let bold = ["bold", "black", "heavy", "semibold", "demi"]
+        .iter()
+        .any(|k| lower.contains(k));
     let italic = lower.contains("italic") || lower.contains("oblique");
     let family = strip_decorations(base.split(['-', ',']).next().unwrap_or(base));
-    fonts.iter().find(|f| {
-        f.bold == bold && f.italic == italic && f.families.iter().any(|fam| strip_decorations(fam) == family)
-    })
+    fonts
+        .iter()
+        .find(|f| f.bold == bold && f.italic == italic && f.families.iter().any(|fam| strip_decorations(fam) == family))
 }
 
 /// Embed in `doc` a subset of `font` containing the characters of `text`.
@@ -188,7 +196,11 @@ pub fn embed(doc: &mut Document, font: &SystemFont, text: &str) -> Option<(Objec
         }
         (0..6).map(|i| (b'A' + ((h >> (i * 5)) % 26) as u8) as char).collect()
     };
-    let ps_name = if font.ps_name.is_empty() { "Font".to_string() } else { font.ps_name.clone() };
+    let ps_name = if font.ps_name.is_empty() {
+        "Font".to_string()
+    } else {
+        font.ps_name.clone()
+    };
     let base_font = format!("{tag}+{ps_name}");
 
     let mut file_dict = Dictionary::new();
@@ -241,7 +253,11 @@ pub fn embed(doc: &mut Document, font: &SystemFont, text: &str) -> Option<(Objec
         ("Type", Object::Name(b"Font".to_vec())),
         (
             "Subtype",
-            Object::Name(if truetype { b"CIDFontType2".to_vec() } else { b"CIDFontType0".to_vec() }),
+            Object::Name(if truetype {
+                b"CIDFontType2".to_vec()
+            } else {
+                b"CIDFontType0".to_vec()
+            }),
         ),
         ("BaseFont", Object::Name(base_font.clone().into_bytes())),
         (
@@ -270,7 +286,11 @@ pub fn embed(doc: &mut Document, font: &SystemFont, text: &str) -> Option<(Objec
     for chunk in entries.chunks(100) {
         cmap += &format!("{} beginbfchar\n", chunk.len());
         for (gid, ch) in chunk {
-            let utf16: String = ch.encode_utf16(&mut [0; 2]).iter().map(|u| format!("{u:04X}")).collect();
+            let utf16: String = ch
+                .encode_utf16(&mut [0; 2])
+                .iter()
+                .map(|u| format!("{u:04X}"))
+                .collect();
             cmap += &format!("<{gid:04X}> <{utf16}>\n");
         }
         cmap += "endbfchar\n";

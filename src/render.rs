@@ -235,7 +235,9 @@ pub fn page_pixels(w: f64, h: f64, scale: f32) -> [u32; 2] {
     ]
 }
 
-fn rasterize<'a>(
+/// Render `page` (or the `region` of it, in pixels at `scale`) on a white background.
+/// Returns the position and size of the image within the page, and its pixels.
+pub(crate) fn rasterize<'a>(
     page: &'a Page<'a>,
     cache: &RenderCache<'a>,
     settings: &InterpreterSettings,
@@ -276,10 +278,21 @@ mod bench {
     use std::time::Instant;
 
     /// `PDF_BENCH=file.pdf cargo test --release bench -- --ignored --nocapture`
+    /// (without `PDF_BENCH`: the first PDF of the local `tests/` folder).
     #[test]
     #[ignore]
     fn bench() {
-        let path = std::env::var("PDF_BENCH").expect("PDF_BENCH");
+        let path = std::env::var_os("PDF_BENCH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+                let mut pdfs: Vec<_> = std::fs::read_dir(&dir)
+                    .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+                    .unwrap_or_default();
+                pdfs.retain(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")));
+                pdfs.sort();
+                pdfs.into_iter().next().expect("set PDF_BENCH or put a PDF in tests/")
+            });
         let bytes = std::fs::read(&path).unwrap();
         let t = Instant::now();
         let doc = lopdf::Document::load_mem(&bytes).unwrap();

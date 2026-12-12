@@ -12,6 +12,7 @@ dependencies = [
  "lopdf",
  "rfd",
  "subsetter",
+ "sys-locale",
  "ttf-parser",
 ]
 

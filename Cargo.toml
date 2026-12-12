@@ -10,6 +10,7 @@ hayro = "0.9"
 lopdf = "0.48"
 rfd = "0.18"
 subsetter = "0.2"
+sys-locale = "0.3"
 ttf-parser = "0.25"
 
 # Dependencies (PDF parsing and rasterization) are always compiled with full

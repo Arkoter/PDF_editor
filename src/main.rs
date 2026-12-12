@@ -3,7 +3,12 @@
 mod app;
 mod engine;
 mod fonts;
+mod i18n;
 mod render;
+mod search;
+
+#[cfg(test)]
+mod fixtures;
 
 use eframe::egui;
 

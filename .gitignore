@@ -1,2 +1,4 @@
 /target
 .idea/
+# Local test PDFs: never pushed
+/tests/
